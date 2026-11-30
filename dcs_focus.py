@@ -925,20 +925,35 @@ user32.PostMessageW.restype = wintypes.BOOL
 
 WM_CLOSE = 0x0010
 PROCESS_TERMINATE = 0x0001
+SEE_MASK_NOCLOSEPROCESS = 0x00000040
+SEE_MASK_NOASYNC = 0x00000100
+SW_SHOWNORMAL = 1
 
 
-def list_processes() -> list[tuple[str, int]]:
-    """(lower-case executable name, pid) for every running process."""
+class ProcessInfo(NamedTuple):
+    name: str
+    pid: int
+    parent: int
+
+
+def list_processes() -> list[ProcessInfo]:
+    """Every running process with its executable name and parent id."""
     snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
     if not snapshot or snapshot == ctypes.c_void_p(-1).value:
         return []
-    found: list[tuple[str, int]] = []
+    found: list[ProcessInfo] = []
     try:
         entry = PROCESSENTRY32W()
         entry.dwSize = ctypes.sizeof(entry)
         more = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
         while more:
-            found.append(((entry.szExeFile or "").lower(), int(entry.th32ProcessID)))
+            found.append(
+                ProcessInfo(
+                    (entry.szExeFile or "").lower(),
+                    int(entry.th32ProcessID),
+                    int(entry.th32ParentProcessID),
+                )
+            )
             more = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
     finally:
         kernel32.CloseHandle(snapshot)
@@ -947,7 +962,23 @@ def list_processes() -> list[tuple[str, int]]:
 
 def running_process_names() -> set[str]:
     """Lower-case executable names of all running processes."""
-    return {name for name, _pid in list_processes()}
+    return {entry.name for entry in list_processes()}
+
+
+def process_tree(pids: set[int]) -> set[int]:
+    """The given pids plus every descendant process."""
+    children: dict[int, list[int]] = {}
+    for entry in list_processes():
+        children.setdefault(entry.parent, []).append(entry.pid)
+    tree = {pid for pid in pids if pid and pid != os.getpid()}
+    stack = list(tree)
+    while stack:
+        parent = stack.pop()
+        for child in children.get(parent, ()):
+            if child not in tree:
+                tree.add(child)
+                stack.append(child)
+    return tree
 
 
 def ask_windows_to_close(pids: set[int]) -> int:
@@ -981,6 +1012,27 @@ def terminate_process(pid: int) -> bool:
         kernel32.CloseHandle(handle)
 
 
+def _close_pids(pids: set[int], grace_seconds: float) -> None:
+    """Ask the processes (and their children) to close, then terminate them."""
+    targets = process_tree(pids)
+    if not targets:
+        return
+    ask_windows_to_close(targets)
+
+    deadline = time.monotonic() + max(0.0, grace_seconds)
+    while time.monotonic() < deadline:
+        alive = {entry.pid for entry in list_processes()} & targets
+        if not alive:
+            return
+        time.sleep(0.1)
+
+    # children may have appeared while the parents were shutting down
+    for entry in list_processes():
+        if entry.pid in process_tree(targets):
+            if terminate_process(entry.pid):
+                log.info("terminated %s (pid %s)", entry.name, entry.pid)
+
+
 def close_listed_programs(entries: list, grace_seconds: float = 2.0) -> list[str]:
     """Close (then forcibly terminate) the running programs from the list.
 
@@ -998,30 +1050,120 @@ def close_listed_programs(entries: list, grace_seconds: float = 2.0) -> list[str
 
     own_pid = os.getpid()
     targets = [
-        (name, pid) for name, pid in list_processes() if name in labels and pid != own_pid
+        entry for entry in list_processes() if entry.name in labels and entry.pid != own_pid
     ]
     if not targets:
         return []
 
-    pids = {pid for _name, pid in targets}
-    for name, pid in sorted(targets):
-        log.info("closing %s (pid %s)", labels[name], pid)
-    ask_windows_to_close(pids)
+    for entry in targets:
+        log.info("closing %s (pid %s)", labels[entry.name], entry.pid)
+    _close_pids({entry.pid for entry in targets}, grace_seconds)
+    return sorted({labels[entry.name] for entry in targets})
 
-    deadline = time.monotonic() + max(0.0, grace_seconds)
-    while time.monotonic() < deadline:
-        remaining = [pid for name, pid in list_processes() if name in labels and pid != own_pid]
-        if not remaining:
-            break
-        time.sleep(0.1)
 
-    for name, pid in list_processes():
-        if name in labels and pid != own_pid:
-            if terminate_process(pid):
-                log.info("terminated %s (pid %s)", labels[name], pid)
-            else:
-                log.warning("could not terminate %s (pid %s)", labels[name], pid)
-    return sorted({labels[name] for name, _pid in targets})
+LAUNCHED_NAME = "launched.json"
+
+
+class LaunchedPrograms:
+    """Programs this app started, remembered so they can be closed later."""
+
+    def __init__(self, path: str | None = None):
+        self._path = path or os.path.join(APP_DIR, LAUNCHED_NAME)
+        self._lock = threading.Lock()
+        self._items = self._load()
+        self.prune()
+
+    def _load(self) -> list[dict]:
+        try:
+            with open(self._path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            if isinstance(data, list):
+                return [dict(item) for item in data if isinstance(item, dict) and item.get("pid")]
+        except (OSError, ValueError):
+            pass
+        return []
+
+    def save(self) -> None:
+        with self._lock:
+            payload = [dict(item) for item in self._items]
+        try:
+            temp = self._path + ".tmp"
+            with open(temp, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, indent=2)
+            os.replace(temp, self._path)
+        except OSError:
+            log.debug("could not write %s", self._path, exc_info=True)
+
+    def add(self, label: str, pid: int, executable: str) -> None:
+        with self._lock:
+            self._items.append({"label": label, "pid": int(pid), "exe": executable.lower()})
+        self.save()
+
+    def current(self) -> list[dict]:
+        with self._lock:
+            return [dict(item) for item in self._items]
+
+    def alive(self) -> list[dict]:
+        running = {entry.pid: entry.name for entry in list_processes()}
+        return [
+            item
+            for item in self.current()
+            if running.get(int(item.get("pid", 0))) == str(item.get("exe", "")).lower()
+        ]
+
+    def clear(self) -> None:
+        with self._lock:
+            self._items = []
+        self.save()
+
+    def prune(self) -> None:
+        running = {entry.pid: entry.name for entry in list_processes()}
+        with self._lock:
+            self._items = [
+                item
+                for item in self._items
+                if running.get(int(item.get("pid", 0))) == str(item.get("exe", "")).lower()
+            ]
+        self.save()
+
+
+def close_managed_programs(launched: "LaunchedPrograms", grace_seconds: float = 1.5) -> list[str]:
+    """Close the programs this app launched, including their child processes."""
+    items = launched.alive()
+    if not items:
+        launched.prune()
+        return []
+    pids = {int(item["pid"]) for item in items}
+    _close_pids(pids, grace_seconds)
+    launched.prune()
+    return sorted({str(item.get("label") or item.get("exe") or "program") for item in items})
+
+
+class SHELLEXECUTEINFOW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("fMask", wintypes.ULONG),
+        ("hwnd", wintypes.HWND),
+        ("lpVerb", wintypes.LPCWSTR),
+        ("lpFile", wintypes.LPCWSTR),
+        ("lpParameters", wintypes.LPCWSTR),
+        ("lpDirectory", wintypes.LPCWSTR),
+        ("nShow", ctypes.c_int),
+        ("hInstApp", wintypes.HINSTANCE),
+        ("lpIDList", ctypes.c_void_p),
+        ("lpClass", wintypes.LPCWSTR),
+        ("hkeyClass", wintypes.HKEY),
+        ("dwHotKey", wintypes.DWORD),
+        ("hIcon", wintypes.HANDLE),
+        ("hProcess", wintypes.HANDLE),
+    ]
+
+
+shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+shell32.ShellExecuteExW.argtypes = [ctypes.POINTER(SHELLEXECUTEINFOW)]
+shell32.ShellExecuteExW.restype = wintypes.BOOL
+kernel32.GetProcessId.argtypes = [wintypes.HANDLE]
+kernel32.GetProcessId.restype = wintypes.DWORD
 
 
 def split_arguments(text: str) -> list[str]:
@@ -1034,8 +1176,25 @@ def split_arguments(text: str) -> list[str]:
     return [part[1:-1] if len(part) >= 2 and part[0] == part[-1] == '"' else part for part in parts]
 
 
-def launch_program(entry: dict) -> None:
-    """Start one program from the list."""
+def _shell_execute(path: str) -> int | None:
+    info = SHELLEXECUTEINFOW()
+    info.cbSize = ctypes.sizeof(SHELLEXECUTEINFOW)
+    info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC
+    info.lpVerb = "open"
+    info.lpFile = path
+    info.nShow = SW_SHOWNORMAL
+    if not shell32.ShellExecuteExW(ctypes.byref(info)):
+        raise OSError(ctypes.get_last_error(), f"ShellExecuteEx failed for {path}")
+    if not info.hProcess:
+        return None
+    try:
+        return int(kernel32.GetProcessId(info.hProcess))
+    finally:
+        kernel32.CloseHandle(info.hProcess)
+
+
+def launch_program(entry: dict) -> int | None:
+    """Start one program from the list; returns its pid when one is known."""
     path = str(entry.get("path", "")).strip()
     if not path:
         raise ValueError("no path set")
@@ -1045,23 +1204,29 @@ def launch_program(entry: dict) -> None:
     suffix = os.path.splitext(path)[1].lower()
     working_dir = os.path.dirname(path) or None
     if suffix in (".lnk", ".url"):
-        os.startfile(path)  # shortcuts have to go through the shell
-        return
+        return _shell_execute(path)  # shortcuts have to go through the shell
     if suffix in (".bat", ".cmd"):
-        subprocess.Popen(["cmd", "/c", path, *arguments], cwd=working_dir, close_fds=True)
-        return
-    subprocess.Popen([path, *arguments], cwd=working_dir, close_fds=True)
+        return subprocess.Popen(["cmd", "/c", path, *arguments], cwd=working_dir, close_fds=True).pid
+    return subprocess.Popen([path, *arguments], cwd=working_dir, close_fds=True).pid
 
 
 class ProgramLauncher(threading.Thread):
     """Starts the configured programs in order, waiting between each one."""
 
-    def __init__(self, entries: list, delay_ms: int, skip_running: bool, events=None):
+    def __init__(
+        self,
+        entries: list,
+        delay_ms: int,
+        skip_running: bool,
+        events=None,
+        launched: "LaunchedPrograms | None" = None,
+    ):
         super().__init__(name="program-launcher", daemon=True)
         self._entries = [dict(entry) for entry in entries if entry.get("path")]
         self._delay = max(0, int(delay_ms)) / 1000.0
         self._skip_running = skip_running
         self._events = events
+        self._launched = launched
 
     def _status(self, message: str) -> None:
         log.info(message)
@@ -1081,7 +1246,9 @@ class ProgramLauncher(threading.Thread):
                 self._status(f"{label} is already running — skipped.")
                 continue
             try:
-                launch_program(entry)
+                pid = launch_program(entry)
+                if pid and self._launched is not None:
+                    self._launched.add(label, pid, executable)
                 self._status(f"Started {label}.")
             except Exception as error:
                 log.warning("could not start %s: %s", label, error)
@@ -1410,7 +1577,7 @@ def enable_dpi_awareness() -> None:
 
 
 class FocusApp:
-    def __init__(self, settings: dict, watcher: Watcher):
+    def __init__(self, settings: dict, watcher: Watcher, launched: "LaunchedPrograms | None" = None):
         import tkinter as tk
         from tkinter import filedialog, messagebox, simpledialog, ttk
 
@@ -1420,6 +1587,7 @@ class FocusApp:
         self.filedialog = filedialog
         self.simpledialog = simpledialog
         self.watcher = watcher
+        self.launched = launched
         self.settings = dict(settings)
         self._controllers: dict[str, Controller] = {}
         self._windows: dict[str, WindowInfo] = {}
@@ -1911,14 +2079,20 @@ class FocusApp:
             for entry in self.programs
             if os.path.basename(str(entry.get("path", ""))).lower() in running_process_names()
         ]
-        if running:
-            names = "\n".join(
-                f"• {entry.get('name') or os.path.basename(str(entry.get('path', '')))}"
-                for entry in running
-            )
+        managed = self.launched.alive() if self.launched is not None else []
+        names: list[str] = [
+            str(entry.get("name") or os.path.basename(str(entry.get("path", ""))))
+            for entry in running
+        ]
+        for item in managed:
+            label = str(item.get("label") or item.get("exe") or "program")
+            if label not in names:
+                names.append(label)
+        if names:
+            listing = "\n".join(f"• {name}" for name in names)
             if not self.messagebox.askyesno(
                 APP_NAME,
-                f"Close these programs and exit DCS Focus?\n\n{names}",
+                f"Close these programs and exit DCS Focus?\n\n{listing}",
                 parent=self.root,
             ):
                 return
@@ -1931,6 +2105,10 @@ class FocusApp:
 
     def on_close(self) -> None:
         self._save()
+        if self.launched is not None:
+            closed = close_managed_programs(self.launched)
+            if closed:
+                log.info("closed launched programs: %s", ", ".join(closed))
         self.watcher.set_mode("idle")
         self.root.destroy()
 
@@ -2098,6 +2276,7 @@ def main(argv: list[str] | None = None) -> int:
     watcher = Watcher(settings)
     watcher.start()
 
+    launched = LaunchedPrograms()
     programs = settings.get("start_programs") or []
     if programs:
         ProgramLauncher(
@@ -2105,13 +2284,14 @@ def main(argv: list[str] | None = None) -> int:
             settings.get("program_delay_ms", 2000),
             bool(settings.get("skip_running_programs", True)),
             watcher.events,
+            launched,
         ).start()
 
     if args.headless:
         return run_headless(watcher, settings)
 
     enable_dpi_awareness()
-    app = FocusApp(settings, watcher)
+    app = FocusApp(settings, watcher, launched)
     app.run()
     watcher.stop()
     return 0

@@ -19,7 +19,8 @@ portable exe, no Python needed.
   chat…) started in order when DCS Focus opens, with a configurable delay (2000 ms by
   default) before each one, skipping anything already running.
 - **Close all & exit** button: asks the listed programs to close (WM_CLOSE), terminates
-  the stragglers, then quits DCS Focus.
+  the stragglers, then quits DCS Focus. Programs the app started are also closed when
+  you simply close the window.
 - Targets DCS by process name (`DCS.exe`), so it survives DCS updates and title changes.
 - Restores DCS if it is minimized, and does nothing when DCS is already in front.
 - **Remembers its window position** (multi-monitor aware) and reopens there next time.
@@ -81,17 +82,21 @@ the button trigger); at least one of the two triggers must stay enabled.
   and leaves an already-running copy alone.
 
 The list runs once, at app start, in parallel with the joystick monitoring — starting
-DCS Focus at login therefore starts your tools too. Shortcuts (`.lnk`) are launched
-through the shell, so the running-check cannot see their target; use the `.exe` when
-you want the skip behaviour.
+DCS Focus at login therefore starts your tools too. Every program it starts is recorded
+by process id in `launched.json` (next to the exe), together with child processes, so
+it can be shut down again later. Shortcuts (`.lnk`) are launched through the shell, and
+their target process is recorded the same way.
 
 Programs that open a window will take the foreground as they start; background tools
 (SimShaker, OpenTrack, voice chat) usually don't.
 
-The **✕ Close all & exit** button (bottom right) shuts the listed programs down before
-quitting: it posts `WM_CLOSE` to their windows, waits two seconds, then terminates
-whatever is left. It asks first when something from the list is running. Shortcuts
-(`.lnk`) cannot be matched to a process, so they are not closed this way.
+The **✕ Close all & exit** button (bottom right) shuts the programs down before
+quitting: it posts `WM_CLOSE` to their windows, waits, then terminates whatever is
+left — including child processes. It asks first when something is running.
+
+Closing the window with **X** does the same for the programs DCS Focus launched,
+without asking. Programs you started yourself and only listed are left alone unless
+you use the button.
 
 Now alt-tab to anything and press your button: DCS comes forward. Other apps are
 unaffected — only this process listens for that button.
@@ -184,13 +189,19 @@ which is what most DCS players use.
 **Two copies running.** Each copy polls and focuses independently, which is harmless
 but unnecessary — keep just one window or one `run-headless.vbs` shortcut.
 
+**My program list keeps disappearing.** DCS Focus writes `settings.json` when it
+closes, so hand-edits made while the app is running are overwritten by the copy in
+memory. Edit the file only while the app is closed, or use **Add…** in the window
+(which saves immediately).
+
 ## Files
 
 | File | Purpose |
 | --- | --- |
 | `dist\DCS Focus.exe` | standalone build (no Python needed) |
 | `dcs_focus.py` | the app source (GUI, DirectInput code, watcher, CLI) |
-| `settings.json` | saved controller GUID, button and target (created automatically) |
+| `settings.json` | saved controller GUID, button, target, window position (created automatically) |
+| `launched.json` | programs this app started, with their process ids (created automatically) |
 | `build-exe.bat` | rebuilds the exe (`PyInstaller`, icon + version info) |
 | `icon.ico`, `version.txt` | build resources |
 | `run-dcs-focus.bat` | starts the GUI (exe if built, else Python) |
