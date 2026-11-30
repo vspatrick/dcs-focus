@@ -84,8 +84,9 @@ the button trigger); at least one of the two triggers must stay enabled.
 The list runs once, at app start, in parallel with the joystick monitoring — starting
 DCS Focus at login therefore starts your tools too. Every program it starts is recorded
 by process id in `launched.json` (next to the exe), together with child processes, so
-it can be shut down again later. Shortcuts (`.lnk`) are launched through the shell, and
-their target process is recorded the same way.
+it can be shut down again later. Shortcuts (`.lnk`) are launched through the shell and
+resolved to their real executable (including MSI "advertised" shortcuts), so the
+running-check and the close button see the actual process name.
 
 Programs that open a window will take the foreground as they start; background tools
 (SimShaker, OpenTrack, voice chat) usually don't.

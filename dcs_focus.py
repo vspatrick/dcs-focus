@@ -1043,8 +1043,9 @@ def close_listed_programs(entries: list, grace_seconds: float = 2.0) -> list[str
         path = str(entry.get("path", ""))
         if not path:
             continue
-        executable = os.path.basename(path).lower()
-        labels.setdefault(executable, entry.get("name") or os.path.basename(path))
+        label = entry.get("name") or os.path.basename(path)
+        for executable in entry_executables(entry):
+            labels.setdefault(executable, label)
     if not labels:
         return []
 
@@ -1165,6 +1166,109 @@ shell32.ShellExecuteExW.restype = wintypes.BOOL
 kernel32.GetProcessId.argtypes = [wintypes.HANDLE]
 kernel32.GetProcessId.restype = wintypes.DWORD
 
+msi = ctypes.WinDLL("msi")
+msi.MsiGetShortcutTargetW.argtypes = [
+    wintypes.LPCWSTR,
+    wintypes.LPWSTR,
+    wintypes.LPWSTR,
+    wintypes.LPWSTR,
+]
+msi.MsiGetShortcutTargetW.restype = wintypes.UINT
+msi.MsiGetComponentPathW.argtypes = [
+    wintypes.LPCWSTR,
+    wintypes.LPCWSTR,
+    wintypes.LPWSTR,
+    ctypes.POINTER(wintypes.DWORD),
+]
+msi.MsiGetComponentPathW.restype = ctypes.c_int
+
+CLSID_SHELLLINK = _guid_from_text("{00021401-0000-0000-C000-000000000046}")
+IID_ISHELLLINKW = _guid_from_text("{000214F9-0000-0000-C000-000000000046}")
+IID_IPERSISTFILE = _guid_from_text("{0000010B-0000-0000-C000-000000000046}")
+
+ole32.CoCreateInstance.argtypes = [
+    ctypes.POINTER(GUID),
+    ctypes.c_void_p,
+    wintypes.DWORD,
+    ctypes.POINTER(GUID),
+    ctypes.POINTER(ctypes.c_void_p),
+]
+ole32.CoCreateInstance.restype = ctypes.c_long
+
+
+def _shell_link_target(path: str) -> str | None:
+    """Target recorded inside a .lnk (an installer stub for advertised shortcuts)."""
+    _ensure_com()
+    link = ctypes.c_void_p()
+    hr = ole32.CoCreateInstance(
+        ctypes.byref(CLSID_SHELLLINK), None, 1, ctypes.byref(IID_ISHELLLINKW), ctypes.byref(link)
+    )
+    if hr < 0 or not link:
+        return None
+    persist = ctypes.c_void_p()
+    try:
+        hr = _com(link, 0, ctypes.c_long, ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p))(
+            ctypes.byref(IID_IPERSISTFILE), ctypes.byref(persist)
+        )
+        if hr < 0 or not persist:
+            return None
+        try:
+            hr = _com(persist, 5, ctypes.c_long, wintypes.LPCWSTR, wintypes.DWORD)(path, 0)
+            if hr < 0:
+                return None
+            buffer = ctypes.create_unicode_buffer(260)
+            hr = _com(
+                link, 3, ctypes.c_long, wintypes.LPWSTR, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD
+            )(buffer, 260, None, 0)
+            if hr == 0 and buffer.value:
+                return buffer.value
+            return None
+        finally:
+            _com(persist, 2, wintypes.ULONG)()
+    finally:
+        _com(link, 2, wintypes.ULONG)()
+
+
+def _msi_shortcut_target(path: str) -> str | None:
+    """Real executable behind an MSI "advertised" shortcut, if it is one."""
+    product = ctypes.create_unicode_buffer(64)
+    feature = ctypes.create_unicode_buffer(64)
+    component = ctypes.create_unicode_buffer(64)
+    try:
+        if msi.MsiGetShortcutTargetW(path, product, feature, component) != 0:
+            return None
+        if not product.value or not component.value:
+            return None
+        size = wintypes.DWORD(260)
+        buffer = ctypes.create_unicode_buffer(260)
+        state = msi.MsiGetComponentPathW(
+            product.value, component.value, buffer, ctypes.byref(size)
+        )
+    except OSError:
+        return None
+    if state in (3, 4) and buffer.value:  # INSTALLSTATE_LOCAL / INSTALLSTATE_SOURCE
+        return buffer.value
+    return None
+
+
+def shortcut_target(path: str) -> str | None:
+    """Resolve a .lnk shortcut to the executable it points at."""
+    if not path.lower().endswith(".lnk"):
+        return None
+    return _msi_shortcut_target(path) or _shell_link_target(path)
+
+
+def entry_executables(entry: dict) -> set[str]:
+    """Lower-case executable names an entry can be running as (shortcuts resolved)."""
+    path = str(entry.get("path", "")).strip()
+    if not path:
+        return set()
+    names = {os.path.basename(path).lower()}
+    target = shortcut_target(path)
+    if target:
+        names.add(os.path.basename(target).lower())
+    return {name for name in names if name}
+
 
 def split_arguments(text: str) -> list[str]:
     if not (text or "").strip():
@@ -1241,19 +1345,31 @@ class ProgramLauncher(threading.Thread):
             time.sleep(self._delay)
             path = str(entry.get("path", ""))
             label = str(entry.get("name") or os.path.basename(path) or "program")
-            executable = os.path.basename(path).lower()
-            if self._skip_running and executable and executable in running_process_names():
+            candidates = entry_executables(entry)
+            if self._skip_running and candidates & running_process_names():
                 self._status(f"{label} is already running — skipped.")
                 continue
             try:
                 pid = launch_program(entry)
                 if pid and self._launched is not None:
-                    self._launched.add(label, pid, executable)
+                    self._launched.add(label, pid, self._process_name(pid) or os.path.basename(path))
                 self._status(f"Started {label}.")
             except Exception as error:
                 log.warning("could not start %s: %s", label, error)
                 if self._events is not None:
                     self._events.put(("status", f"Could not start {label}: {error}"))
+
+    @staticmethod
+    def _process_name(pid: int, timeout: float = 1.0) -> str | None:
+        """The executable name a pid is running as (shortcuts start another exe)."""
+        deadline = time.monotonic() + timeout
+        while True:
+            for entry in list_processes():
+                if entry.pid == pid:
+                    return entry.name
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.05)
 
 
 # ---------------------------------------------------------------------------
@@ -2074,10 +2190,9 @@ class FocusApp:
     # -- shutdown ---------------------------------------------------------
     def close_all_and_exit(self) -> None:
         """Close the listed programs, then quit DCS Focus."""
+        running_names = running_process_names()
         running = [
-            entry
-            for entry in self.programs
-            if os.path.basename(str(entry.get("path", ""))).lower() in running_process_names()
+            entry for entry in self.programs if entry_executables(entry) & running_names
         ]
         managed = self.launched.alive() if self.launched is not None else []
         names: list[str] = [
