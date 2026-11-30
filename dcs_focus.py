@@ -51,6 +51,8 @@ DEFAULT_SETTINGS = {
     "start_programs": [],
     "program_delay_ms": 2000,
     "skip_running_programs": True,
+    "window_x": None,
+    "window_y": None,
     "poll_ms": 15,
     "autostart_monitor": True,
 }
@@ -840,6 +842,54 @@ def focus_window(hwnd: int) -> bool:
     return False
 
 
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
+MONITORENUMPROC = ctypes.WINFUNCTYPE(
+    wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.LPARAM
+)
+user32.EnumDisplayMonitors.argtypes = [
+    wintypes.HDC,
+    ctypes.POINTER(wintypes.RECT),
+    MONITORENUMPROC,
+    wintypes.LPARAM,
+]
+user32.EnumDisplayMonitors.restype = wintypes.BOOL
+user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(MONITORINFO)]
+user32.GetMonitorInfoW.restype = wintypes.BOOL
+
+
+def monitor_work_areas() -> list[tuple[int, int, int, int]]:
+    """(left, top, right, bottom) of each monitor's work area, in screen pixels."""
+    areas: list[tuple[int, int, int, int]] = []
+
+    @MONITORENUMPROC
+    def callback(hmonitor, _hdc, _rect, _data):
+        info = MONITORINFO()
+        info.cbSize = ctypes.sizeof(MONITORINFO)
+        if user32.GetMonitorInfoW(hmonitor, ctypes.byref(info)):
+            work = info.rcWork
+            areas.append((work.left, work.top, work.right, work.bottom))
+        return True
+
+    user32.EnumDisplayMonitors(None, None, callback, 0)
+    return areas
+
+
+def is_position_on_screen(x: int, y: int) -> bool:
+    """True when the window's title-bar area lands inside a monitor's work area."""
+    return any(
+        left <= x + 60 < right and top <= y + 15 < bottom
+        for left, top, right, bottom in monitor_work_areas()
+    )
+
+
 # ---------------------------------------------------------------------------
 # Companion programs (started when DCS Focus opens)
 # ---------------------------------------------------------------------------
@@ -1310,6 +1360,7 @@ class FocusApp:
         self.status_var = tk.StringVar(value="Idle.")
 
         self._build()
+        self._restore_window_position()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.bind("<Escape>", lambda _event: self.cancel_learn())
         self.refresh_devices(preselect=settings.get("device_guid", ""))
@@ -1455,6 +1506,17 @@ class FocusApp:
             padding=(14, 8, 14, 12),
         )
         status.pack(fill="x")
+
+    def _restore_window_position(self) -> None:
+        """Put the window back where it was, unless that spot no longer exists."""
+        x = self.settings.get("window_x")
+        y = self.settings.get("window_y")
+        if not isinstance(x, int) or not isinstance(y, int):
+            return
+        if not is_position_on_screen(x, y):
+            log.debug("saved window position %s,%s is off-screen; using the default", x, y)
+            return
+        self.root.geometry(f"+{x}+{y}")
 
     # -- lookups ----------------------------------------------------------
     def _selected_device(self) -> Controller | None:
@@ -1639,6 +1701,14 @@ class FocusApp:
             button = int(self.button_var.get())
         except ValueError:
             button = int(self.settings.get("button", 1))
+        window_x = self.settings.get("window_x")
+        window_y = self.settings.get("window_y")
+        try:
+            if self.root.winfo_viewable() and self.root.state() != "iconic":
+                window_x = int(self.root.winfo_x())
+                window_y = int(self.root.winfo_y())
+        except Exception:
+            pass
         return {
             "device_guid": device.guid if device else str(self.settings.get("device_guid", "")),
             "device_name": device.name if device else str(self.settings.get("device_name", "")),
@@ -1651,6 +1721,8 @@ class FocusApp:
             "start_programs": [dict(entry) for entry in self.programs],
             "program_delay_ms": self._program_delay(),
             "skip_running_programs": bool(self.skip_running_var.get()),
+            "window_x": window_x,
+            "window_y": window_y,
             "poll_ms": 15,
             "autostart_monitor": bool(self.autostart_var.get()),
         }

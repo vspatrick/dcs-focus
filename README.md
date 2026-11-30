@@ -20,6 +20,7 @@ portable exe, no Python needed.
   default) before each one, skipping anything already running.
 - Targets DCS by process name (`DCS.exe`), so it survives DCS updates and title changes.
 - Restores DCS if it is minimized, and does nothing when DCS is already in front.
+- **Remembers its window position** (multi-monitor aware) and reopens there next time.
 - Pure Python standard library — no `pip install`, no service, no background tray app.
 
 ## Requirements
@@ -133,6 +134,9 @@ Diagnostics and focus results are written to `dcs_focus.log` (rotated, max ~256 
 - Bringing a window forward is attempted in escalating steps: `SetForegroundWindow`,
   then `AttachThreadInput` + `BringWindowToTop`, then an ALT-tap unlock, then
   `SwitchToThisWindow`, with a short grace period before it reports failure.
+- Its own window position is saved on close (`window_x`/`window_y` in
+  `settings.json`). On start it is checked against the monitor work areas, so a
+  position on a disconnected monitor falls back to the default placement.
 
 ## Troubleshooting
 
