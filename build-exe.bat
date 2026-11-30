@@ -14,7 +14,9 @@ if errorlevel 1 (
     exit /b 1
 )
 
-if exist settings.json copy /y settings.json "dist\settings.json" >nul
+rem Seed the portable build's settings only on the very first build, so a
+rem rebuilt exe keeps the device/button/window choices made in the app.
+if exist settings.json if not exist "dist\settings.json" copy /y settings.json "dist\settings.json" >nul
 
 echo.
 echo Built "dist\DCS Focus.exe"
