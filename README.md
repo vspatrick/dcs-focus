@@ -4,6 +4,9 @@ A tiny Windows app that brings **DCS World** back to the foreground when you pre
 button on your joystick or throttle — even while you are in another app (browser,
 TeamSpeak, SimAppPro, briefing PDF…).
 
+**Download:** [DCS Focus 1.0.0](https://github.com/vspatrick/dcs-focus/releases/latest) —
+portable exe, no Python needed.
+
 - Works while another window is focused, in windowed, borderless and exclusive
   fullscreen DCS.
 - Reads controllers with **DirectInput**, the same API DCS uses, so devices show their
