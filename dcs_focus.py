@@ -1,0 +1,1643 @@
+#!/usr/bin/env python3
+"""DCS Focus - bring DCS World to the foreground when a joystick button is pressed.
+
+Windows only. Pure Python standard library: ctypes for the Win32/DirectInput
+calls, tkinter for the optional GUI. No third-party packages required.
+
+Usage
+-----
+    pythonw dcs_focus.py            # GUI
+    python  dcs_focus.py --list     # list controllers and open windows
+    python  dcs_focus.py --watch    # print joystick buttons while you press them
+    pythonw dcs_focus.py --headless # monitor with the saved settings, no window
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import json
+import logging
+import logging.handlers
+import os
+import queue
+import struct
+import sys
+import threading
+import time
+from ctypes import wintypes
+from typing import NamedTuple
+
+APP_NAME = "DCS Focus"
+if getattr(sys, "frozen", False):
+    # PyInstaller one-file build: __file__ lives in a temp extraction folder.
+    APP_DIR = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    APP_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_NAME = "settings.json"
+LOG_NAME = "dcs_focus.log"
+
+DEFAULT_SETTINGS = {
+    "device_guid": "",
+    "device_name": "",
+    "button": 1,
+    "process_match": "DCS.exe",
+    "title_match": "",
+    "skip_when_focused": True,
+    "focus_on_axis": False,
+    "poll_ms": 15,
+    "autostart_monitor": True,
+}
+
+log = logging.getLogger("dcs_focus")
+
+
+# ---------------------------------------------------------------------------
+# Win32 plumbing
+# ---------------------------------------------------------------------------
+
+if os.name != "nt":
+    raise SystemExit("DCS Focus only runs on Windows.")
+
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+ole32 = ctypes.WinDLL("ole32")
+dinput = ctypes.WinDLL("dinput8")
+dwmapi = ctypes.WinDLL("dwmapi")
+
+GWL_EXSTYLE = -20
+WS_EX_TOOLWINDOW = 0x00000080
+GA_ROOT = 2
+SW_SHOW = 5
+SW_RESTORE = 9
+VK_MENU = 0x12
+KEYEVENTF_KEYUP = 0x0002
+DWMWA_CLOAKED = 14
+
+WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+user32.SetForegroundWindow.restype = wintypes.BOOL
+user32.BringWindowToTop.argtypes = [wintypes.HWND]
+user32.BringWindowToTop.restype = wintypes.BOOL
+user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.ShowWindow.restype = wintypes.BOOL
+user32.IsWindow.argtypes = [wintypes.HWND]
+user32.IsWindow.restype = wintypes.BOOL
+user32.IsIconic.argtypes = [wintypes.HWND]
+user32.IsIconic.restype = wintypes.BOOL
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.IsWindowVisible.restype = wintypes.BOOL
+user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+user32.GetAncestor.restype = wintypes.HWND
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+user32.AttachThreadInput.restype = wintypes.BOOL
+user32.SetActiveWindow.argtypes = [wintypes.HWND]
+user32.SetFocus.argtypes = [wintypes.HWND]
+user32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_size_t]
+user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetWindowTextW.restype = ctypes.c_int
+user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+user32.GetWindowTextLengthW.restype = ctypes.c_int
+user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.GetWindowLongW.restype = ctypes.c_long
+user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+user32.GetWindowRect.restype = wintypes.BOOL
+user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+user32.EnumWindows.restype = wintypes.BOOL
+user32.DestroyWindow.argtypes = [wintypes.HWND]
+user32.DestroyWindow.restype = wintypes.BOOL
+
+if hasattr(user32, "SwitchToThisWindow"):
+    user32.SwitchToThisWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
+    user32.SwitchToThisWindow.restype = None
+
+kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
+kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+kernel32.OpenProcess.restype = wintypes.HANDLE
+kernel32.QueryFullProcessImageNameW.argtypes = [
+    wintypes.HANDLE,
+    wintypes.DWORD,
+    wintypes.LPWSTR,
+    ctypes.POINTER(wintypes.DWORD),
+]
+kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+dwmapi.DwmGetWindowAttribute.argtypes = [
+    wintypes.HWND,
+    wintypes.DWORD,
+    ctypes.c_void_p,
+    wintypes.DWORD,
+]
+dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+
+
+# ---------------------------------------------------------------------------
+# DirectInput (the same API DCS uses to read your controllers)
+# ---------------------------------------------------------------------------
+
+DIDFT_BUTTON = 0x0000000C
+DIDFT_AXIS = 0x00000003
+DIDFT_ANYINSTANCE = 0x00FFFF00
+DIDFT_OPTIONAL = 0x80000000
+DIDF_ABSAXIS = 0x00000001
+DISCL_NONEXCLUSIVE = 0x00000002
+DISCL_BACKGROUND = 0x00000008
+DI8DEVCLASS_GAMECTRL = 4
+DIEDFL_ATTACHEDONLY = 0x00000001
+BUTTON_SLOTS = 128
+BUTTON_MASK = (1 << BUTTON_SLOTS) - 1
+AXIS_SLOTS = 8
+AXIS_OFFSET = BUTTON_SLOTS
+DATA_SIZE = AXIS_OFFSET + AXIS_SLOTS * 4
+SETTLE_SECONDS = 1.5
+DIPROP_RANGE = 4
+DIPH_BYOFFSET = 1
+AXIS_TRIGGER_FRACTION = 0.08
+AXIS_COOLDOWN_SECONDS = 1.2
+
+# IDirectInput8W vtable offsets
+DI8_CREATEDEVICE = 3
+DI8_ENUMDEVICES = 4
+DI8_RELEASE = 2
+# IDirectInputDevice8W vtable offsets
+DEV_GETCAPABILITIES = 3
+DEV_GETPROPERTY = 5
+DEV_ACQUIRE = 7
+DEV_GETDEVICESTATE = 9
+DEV_SETDATAFORMAT = 11
+DEV_SETCOOPERATIVELEVEL = 13
+DEV_POLL = 25
+DEV_RELEASE = 2
+
+
+class GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+    def __str__(self) -> str:
+        tail = "".join(f"{byte:02X}" for byte in self.Data4)
+        return f"{{{self.Data1:08X}-{self.Data2:04X}-{self.Data3:04X}-{tail[:4]}-{tail[4:]}}}"
+
+
+def _guid_from_text(text: str) -> GUID:
+    body = text.strip("{}")
+    part1, part2, part3, part4, part5 = body.split("-")
+    return GUID(
+        int(part1, 16),
+        int(part2, 16),
+        int(part3, 16),
+        (ctypes.c_ubyte * 8)(*bytes.fromhex(part4 + part5)),
+    )
+
+
+IID_DIRECTINPUT8W = GUID(
+    0xBF798031, 0x483A, 0x4DA2, (ctypes.c_ubyte * 8)(0xAA, 0x99, 0x5D, 0x64, 0xED, 0x36, 0x97, 0x00)
+)
+GUID_BUTTON = GUID(
+    0xA36D02F0, 0xC9F3, 0x11CF, (ctypes.c_ubyte * 8)(0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00)
+)
+GUID_SLIDER = GUID(
+    0xA36D02E6, 0xC9F3, 0x11CF, (ctypes.c_ubyte * 8)(0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00)
+)
+# X, Y, Z, Rx, Ry, Rz (GUIDs A36D02E0..A36D02E5), then two sliders.
+GUID_AXES = [
+    GUID(0xA36D02E0 + index, 0xC9F3, 0x11CF,
+         (ctypes.c_ubyte * 8)(0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00))
+    for index in range(6)
+] + [GUID_SLIDER, GUID_SLIDER]
+
+
+class DIDEVICEINSTANCEW(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("guidInstance", GUID),
+        ("guidProduct", GUID),
+        ("dwDevType", wintypes.DWORD),
+        ("tszInstanceName", wintypes.WCHAR * 260),
+        ("tszProductName", wintypes.WCHAR * 260),
+        ("guidFFDriver", GUID),
+        ("wUsagePage", wintypes.WORD),
+        ("wUsage", wintypes.WORD),
+    ]
+
+
+class DIDEVCAPS(ctypes.Structure):
+    _fields_ = [
+        (name, wintypes.DWORD)
+        for name in (
+            "dwSize",
+            "dwFlags",
+            "dwDevType",
+            "dwAxes",
+            "dwButtons",
+            "dwPOVs",
+            "dwFFSamplePeriod",
+            "dwFFMinTimeResolution",
+            "dwFirmwareRevision",
+            "dwHardwareRevision",
+            "dwFFDriverVersion",
+        )
+    ]
+
+
+class DIOBJECTDATAFORMAT(ctypes.Structure):
+    _fields_ = [
+        ("pguid", ctypes.POINTER(GUID)),
+        ("dwOfs", wintypes.DWORD),
+        ("dwType", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
+class DIDATAFORMAT(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("dwObjSize", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("dwDataSize", wintypes.DWORD),
+        ("dwNumObjs", wintypes.DWORD),
+        ("rgodf", ctypes.POINTER(DIOBJECTDATAFORMAT)),
+    ]
+
+
+class DIPROPHEADER(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("dwHeaderSize", wintypes.DWORD),
+        ("dwObj", wintypes.DWORD),
+        ("dwHow", wintypes.DWORD),
+    ]
+
+
+class DIPROPRANGE(ctypes.Structure):
+    _fields_ = [("diph", DIPROPHEADER), ("lMin", wintypes.LONG), ("lMax", wintypes.LONG)]
+
+
+class WNDCLASSW(ctypes.Structure):
+    _fields_ = [
+        ("style", wintypes.UINT),
+        ("lpfnWndProc", ctypes.c_void_p),
+        ("cbClsExtra", ctypes.c_int),
+        ("cbWndExtra", ctypes.c_int),
+        ("hInstance", wintypes.HINSTANCE),
+        ("hIcon", wintypes.HICON),
+        ("hCursor", wintypes.HANDLE),
+        ("hbrBackground", wintypes.HBRUSH),
+        ("lpszMenuName", wintypes.LPCWSTR),
+        ("lpszClassName", wintypes.LPCWSTR),
+    ]
+
+
+dinput.DirectInput8Create.argtypes = [
+    wintypes.HINSTANCE,
+    wintypes.DWORD,
+    ctypes.POINTER(GUID),
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.c_void_p,
+]
+dinput.DirectInput8Create.restype = ctypes.c_long
+
+DIENUMCALLBACK = ctypes.WINFUNCTYPE(wintypes.BOOL, ctypes.POINTER(DIDEVICEINSTANCEW), ctypes.c_void_p)
+WNDPROC = ctypes.WINFUNCTYPE(
+    ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+)
+
+_com_lock = threading.Lock()
+_com_initialised: dict[int, bool] = {}
+
+_hidden_class_atom = 0
+_hidden_wndproc = None
+_hidden_lock = threading.Lock()
+HIDDEN_CLASS_NAME = "DCSFocusHiddenWindow"
+
+
+def _ensure_com() -> None:
+    """CoInitializeEx once per thread (DirectInput is COM based)."""
+    thread = threading.get_ident()
+    with _com_lock:
+        if _com_initialised.get(thread):
+            return
+    try:
+        ole32.CoInitializeEx(None, 0x2)  # COINIT_APARTMENTTHREADED
+    except OSError:
+        pass
+    with _com_lock:
+        _com_initialised[thread] = True
+
+
+def _com(pointer: ctypes.c_void_p, index: int, restype, *argtypes):
+    """Return a bound callable for a COM vtable slot."""
+    vtable = ctypes.cast(pointer, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+    prototype = ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)
+    return lambda *args: prototype(vtable[index])(pointer, *args)
+
+
+def _make_data_format() -> tuple[DIDATAFORMAT, ctypes.Array]:
+    """A data format with 128 optional button slots plus 8 optional axes.
+
+    Full 128 button slots matter: the Warthog stick rejects shorter formats
+    because of the extra HID collections in its descriptor.
+    """
+    object_count = BUTTON_SLOTS + AXIS_SLOTS
+    objects = (DIOBJECTDATAFORMAT * object_count)()
+    for index in range(BUTTON_SLOTS):
+        objects[index].pguid = ctypes.pointer(GUID_BUTTON)
+        objects[index].dwOfs = index
+        objects[index].dwType = DIDFT_BUTTON | DIDFT_ANYINSTANCE | DIDFT_OPTIONAL
+        objects[index].dwFlags = 0
+    for index in range(AXIS_SLOTS):
+        slot = BUTTON_SLOTS + index
+        objects[slot].pguid = ctypes.pointer(GUID_AXES[index])
+        objects[slot].dwOfs = AXIS_OFFSET + index * 4
+        objects[slot].dwType = DIDFT_AXIS | DIDFT_ANYINSTANCE | DIDFT_OPTIONAL
+        objects[slot].dwFlags = 0
+    data_format = DIDATAFORMAT()
+    data_format.dwSize = ctypes.sizeof(DIDATAFORMAT)
+    data_format.dwObjSize = ctypes.sizeof(DIOBJECTDATAFORMAT)
+    data_format.dwFlags = DIDF_ABSAXIS
+    data_format.dwDataSize = DATA_SIZE
+    data_format.dwNumObjs = object_count
+    data_format.rgodf = objects
+    return data_format, objects
+
+
+def _create_hidden_window() -> int:
+    """A hidden top-level window, required by SetCooperativeLevel."""
+    global _hidden_class_atom, _hidden_wndproc
+    user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.DefWindowProcW.restype = ctypes.c_ssize_t
+    user32.RegisterClassW.argtypes = [ctypes.c_void_p]
+    user32.RegisterClassW.restype = wintypes.ATOM
+    user32.CreateWindowExW.argtypes = [
+        wintypes.DWORD,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.HWND,
+        wintypes.HMENU,
+        wintypes.HINSTANCE,
+        ctypes.c_void_p,
+    ]
+    user32.CreateWindowExW.restype = wintypes.HWND
+
+    with _hidden_lock:
+        if not _hidden_class_atom:
+            _hidden_wndproc = WNDPROC(
+                lambda hwnd, message, wparam, lparam: user32.DefWindowProcW(hwnd, message, wparam, lparam)
+            )
+            window_class = WNDCLASSW()
+            window_class.lpfnWndProc = ctypes.cast(_hidden_wndproc, ctypes.c_void_p)
+            window_class.hInstance = kernel32.GetModuleHandleW(None)
+            window_class.lpszClassName = HIDDEN_CLASS_NAME
+            atom = user32.RegisterClassW(ctypes.byref(window_class))
+            if not atom and ctypes.get_last_error() != 1410:  # ERROR_CLASS_ALREADY_EXISTS
+                raise OSError(ctypes.get_last_error(), "RegisterClassW failed")
+            _hidden_class_atom = atom or 1
+
+    hwnd = user32.CreateWindowExW(
+        0,
+        HIDDEN_CLASS_NAME,
+        "DCS Focus input",
+        0,
+        0,
+        0,
+        0,
+        0,
+        None,
+        None,
+        kernel32.GetModuleHandleW(None),
+        None,
+    )
+    if not hwnd:
+        raise OSError(ctypes.get_last_error(), "CreateWindowExW failed")
+    return hwnd
+
+
+class Controller(NamedTuple):
+    guid: str
+    name: str
+    buttons: int
+    axes: int
+    povs: int
+
+
+class Reading(NamedTuple):
+    buttons: int
+    axes: tuple[int, ...]
+
+
+class ControllerSet:
+    """Owns the DirectInput interface, a hidden window and open devices."""
+
+    def __init__(self) -> None:
+        self._di: ctypes.c_void_p | None = None
+        self._hwnd: int | None = None
+        self._format: DIDATAFORMAT | None = None
+        self._format_objects = None
+        self._devices: dict[str, ctypes.c_void_p] = {}
+        self._info: dict[str, Controller] = {}
+        self._axis_steps: dict[str, tuple[int | None, ...]] = {}
+        self._last_acquire: dict[str, float] = {}
+
+    # -- lifecycle --------------------------------------------------------
+    def open(self) -> bool:
+        if self._di is not None and self._hwnd:
+            return True
+        try:
+            _ensure_com()
+            interface = ctypes.c_void_p()
+            hr = dinput.DirectInput8Create(
+                kernel32.GetModuleHandleW(None),
+                0x0800,
+                ctypes.byref(IID_DIRECTINPUT8W),
+                ctypes.byref(interface),
+                None,
+            )
+            if hr < 0:
+                log.error("DirectInput8Create failed: 0x%08X", hr & 0xFFFFFFFF)
+                return False
+            self._format, self._format_objects = _make_data_format()
+            self._hwnd = _create_hidden_window()
+            self._di = interface
+            return True
+        except Exception:
+            log.exception("could not initialise DirectInput")
+            self._di = None
+            return False
+
+    def close(self) -> None:
+        for guid in list(self._devices):
+            self.release(guid)
+        if self._di is not None:
+            _com(self._di, DI8_RELEASE, wintypes.ULONG)()
+            self._di = None
+        if self._hwnd:
+            user32.DestroyWindow(self._hwnd)
+            self._hwnd = None
+
+    # -- enumeration ------------------------------------------------------
+    def enumerate(self) -> list[Controller]:
+        if self._di is None:
+            return []
+        found: list[Controller] = []
+
+        @DIENUMCALLBACK
+        def callback(info_pointer, _context):
+            try:
+                info = info_pointer.contents
+                caps = DIDEVCAPS()
+                caps.dwSize = ctypes.sizeof(caps)
+                self._read_caps(info.guidInstance, caps)
+                found.append(
+                    Controller(
+                        guid=str(info.guidInstance),
+                        name=(info.tszProductName or info.tszInstanceName or "Controller").strip(),
+                        buttons=int(caps.dwButtons),
+                        axes=int(caps.dwAxes),
+                        povs=int(caps.dwPOVs),
+                    )
+                )
+            except Exception:
+                log.debug("skipped a controller during enumeration", exc_info=True)
+            return True
+
+        hr = _com(self._di, DI8_ENUMDEVICES, ctypes.c_long, wintypes.DWORD, DIENUMCALLBACK,
+                  ctypes.c_void_p, wintypes.DWORD)(
+            DI8DEVCLASS_GAMECTRL, callback, None, DIEDFL_ATTACHEDONLY
+        )
+        if hr < 0:
+            log.error("EnumDevices failed: 0x%08X", hr & 0xFFFFFFFF)
+        return found
+
+    def _read_caps(self, guid: GUID, caps: DIDEVCAPS) -> None:
+        device = ctypes.c_void_p()
+        hr = _com(self._di, DI8_CREATEDEVICE, ctypes.c_long, ctypes.POINTER(GUID),
+                  ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p)(
+            ctypes.byref(guid), ctypes.byref(device), None
+        )
+        if hr < 0:
+            return
+        try:
+            _com(device, DEV_GETCAPABILITIES, ctypes.c_long, ctypes.POINTER(DIDEVCAPS))(ctypes.byref(caps))
+        finally:
+            _com(device, DEV_RELEASE, wintypes.ULONG)()
+
+    # -- devices ----------------------------------------------------------
+    def _open_device(self, guid_text: str) -> ctypes.c_void_p | None:
+        if self._di is None or not self._hwnd:
+            return None
+        device = ctypes.c_void_p()
+        guid = _guid_from_text(guid_text)
+        hr = _com(self._di, DI8_CREATEDEVICE, ctypes.c_long, ctypes.POINTER(GUID),
+                  ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p)(
+            ctypes.byref(guid), ctypes.byref(device), None
+        )
+        if hr < 0:
+            log.debug("CreateDevice failed for %s: 0x%08X", guid_text, hr & 0xFFFFFFFF)
+            return None
+        hr = _com(device, DEV_SETDATAFORMAT, ctypes.c_long, ctypes.c_void_p)(ctypes.byref(self._format))
+        if hr < 0:
+            log.warning("SetDataFormat failed for %s: 0x%08X", guid_text, hr & 0xFFFFFFFF)
+            _com(device, DEV_RELEASE, wintypes.ULONG)()
+            return None
+        hr = _com(device, DEV_SETCOOPERATIVELEVEL, ctypes.c_long, wintypes.HWND, wintypes.DWORD)(
+            self._hwnd, DISCL_BACKGROUND | DISCL_NONEXCLUSIVE
+        )
+        if hr < 0:
+            log.warning("SetCooperativeLevel failed for %s: 0x%08X", guid_text, hr & 0xFFFFFFFF)
+            _com(device, DEV_RELEASE, wintypes.ULONG)()
+            return None
+        _com(device, DEV_ACQUIRE, ctypes.c_long)()
+        self._axis_steps[guid_text] = self._query_axis_steps(device)
+        return device
+
+    def _query_axis_steps(self, device: ctypes.c_void_p) -> tuple[int | None, ...]:
+        """Movement that counts as "input" per axis: 8% of that axis' range."""
+        steps: list[int | None] = []
+        for index in range(AXIS_SLOTS):
+            prop = DIPROPRANGE()
+            prop.diph.dwSize = ctypes.sizeof(DIPROPRANGE)
+            prop.diph.dwHeaderSize = ctypes.sizeof(DIPROPHEADER)
+            prop.diph.dwObj = AXIS_OFFSET + index * 4
+            prop.diph.dwHow = DIPH_BYOFFSET
+            hr = _com(device, DEV_GETPROPERTY, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p)(
+                ctypes.c_void_p(DIPROP_RANGE), ctypes.byref(prop)
+            )
+            if hr == 0 and prop.lMax > prop.lMin:
+                steps.append(max(1, int((prop.lMax - prop.lMin) * AXIS_TRIGGER_FRACTION)))
+            else:
+                steps.append(None)
+        return tuple(steps)
+
+    def attach(self, guid: str) -> bool:
+        if not self.open():
+            return False
+        if guid in self._devices:
+            return True
+        info = next((item for item in self.enumerate() if item.guid == guid), None)
+        if info is None:
+            return False
+        device = self._open_device(guid)
+        if device is None:
+            return False
+        self._devices[guid] = device
+        self._info[guid] = info
+        return True
+
+    def attach_all(self) -> None:
+        if not self.open():
+            return
+        for info in self.enumerate():
+            if info.guid not in self._devices:
+                device = self._open_device(info.guid)
+                if device is not None:
+                    self._devices[info.guid] = device
+                    self._info[info.guid] = info
+
+    def release(self, guid: str) -> None:
+        device = self._devices.pop(guid, None)
+        self._info.pop(guid, None)
+        self._last_acquire.pop(guid, None)
+        self._axis_steps.pop(guid, None)
+        if device is not None:
+            _com(device, DEV_RELEASE, wintypes.ULONG)()
+
+    def name(self, guid: str) -> str:
+        info = self._info.get(guid)
+        return info.name if info else "controller"
+
+    def attached(self, guid: str) -> bool:
+        return guid in self._devices
+
+    def axis_steps(self, guid: str) -> tuple[int | None, ...]:
+        return self._axis_steps.get(guid, (None,) * AXIS_SLOTS)
+
+    # -- reading ----------------------------------------------------------
+    def poll(self, guid: str) -> Reading | None:
+        device = self._devices.get(guid)
+        if device is None:
+            return None
+        _com(device, DEV_POLL, ctypes.c_long)()
+        buffer = (ctypes.c_ubyte * DATA_SIZE)()
+        hr = _com(device, DEV_GETDEVICESTATE, ctypes.c_long, wintypes.DWORD, ctypes.c_void_p)(
+            DATA_SIZE, ctypes.byref(buffer)
+        )
+        if hr < 0:
+            log.debug("GetDeviceState failed for %s: 0x%08X", guid, hr & 0xFFFFFFFF)
+            now = time.monotonic()
+            if now - self._last_acquire.get(guid, 0.0) > 0.5:
+                self._last_acquire[guid] = now
+                _com(device, DEV_ACQUIRE, ctypes.c_long)()
+            return None
+        mask = 0
+        for index in range(BUTTON_SLOTS):
+            if buffer[index]:
+                mask |= 1 << index
+        axes = struct.unpack_from("<8l", bytes(buffer), AXIS_OFFSET)
+        return Reading(mask, axes)
+
+    def poll_all(self) -> dict[str, Reading | None]:
+        return {guid: self.poll(guid) for guid in list(self._devices)}
+
+
+def list_controllers() -> list[Controller]:
+    controllers = ControllerSet()
+    if not controllers.open():
+        return []
+    try:
+        return controllers.enumerate()
+    finally:
+        controllers.close()
+
+
+# ---------------------------------------------------------------------------
+# Windows
+# ---------------------------------------------------------------------------
+
+
+class WindowInfo(NamedTuple):
+    hwnd: int
+    title: str
+    exe: str
+    area: int
+    minimized: bool
+
+    def label(self) -> str:
+        return f"{self.title}   [{self.exe}]"
+
+
+def _is_cloaked(hwnd: int) -> bool:
+    value = wintypes.DWORD(0)
+    try:
+        if dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, ctypes.byref(value), ctypes.sizeof(value)) == 0:
+            return bool(value.value)
+    except OSError:
+        pass
+    return False
+
+
+def _process_name(pid: int) -> str:
+    handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return ""
+    try:
+        buffer = ctypes.create_unicode_buffer(1024)
+        size = wintypes.DWORD(len(buffer))
+        if kernel32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
+            return os.path.basename(buffer.value)
+    finally:
+        kernel32.CloseHandle(handle)
+    return ""
+
+
+def list_windows(include_cloaked: bool = False) -> list[WindowInfo]:
+    """Top-level, visible, titled windows (own process and python shells excluded)."""
+    own_pid = os.getpid()
+    found: list[WindowInfo] = []
+
+    @WNDENUMPROC
+    def _callback(hwnd, _lparam):
+        try:
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            if user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW:
+                return True
+            if user32.GetAncestor(hwnd, GA_ROOT) != hwnd:
+                return True
+            if not include_cloaked and _is_cloaked(hwnd):
+                return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return True
+            buffer = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buffer, length + 1)
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value == own_pid:
+                return True
+            exe = _process_name(pid.value)
+            if exe.lower() in ("python.exe", "pythonw.exe"):
+                return True
+            rect = wintypes.RECT()
+            user32.GetWindowRect(hwnd, ctypes.byref(rect))
+            width = max(0, rect.right - rect.left)
+            height = max(0, rect.bottom - rect.top)
+            found.append(
+                WindowInfo(
+                    hwnd=hwnd,
+                    title=buffer.value,
+                    exe=exe,
+                    area=width * height if width > 120 and height > 60 else 0,
+                    minimized=bool(user32.IsIconic(hwnd)),
+                )
+            )
+        except Exception:  # never let a weird window break enumeration
+            log.debug("window enumeration skipped an entry", exc_info=True)
+        return True
+
+    user32.EnumWindows(_callback, 0)
+    return found
+
+
+def find_window(process_match: str = "", title_match: str = "") -> WindowInfo | None:
+    """Best window matching the process/title filters, preferring a real, restored window."""
+    proc = (process_match or "").strip().lower()
+    title = (title_match or "").strip().lower()
+    candidates = [
+        win
+        for win in list_windows(include_cloaked=True)
+        if (not proc or proc in win.exe.lower()) and (not title or title in win.title.lower())
+    ]
+    if not candidates:
+        return None
+    candidates.sort(key=lambda win: (not win.minimized, win.area), reverse=True)
+    return candidates[0]
+
+
+def _focus_attached(hwnd: int) -> bool:
+    """Classic AttachThreadInput trick for when plain SetForegroundWindow is refused."""
+    current = kernel32.GetCurrentThreadId()
+    foreground = user32.GetForegroundWindow()
+    foreground_tid = user32.GetWindowThreadProcessId(foreground, None) if foreground else 0
+    target_tid = user32.GetWindowThreadProcessId(hwnd, None)
+    attached: list[int] = []
+    try:
+        for tid in (foreground_tid, target_tid):
+            if tid and tid != current and user32.AttachThreadInput(current, tid, True):
+                attached.append(tid)
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+        user32.SetActiveWindow(hwnd)
+        user32.SetFocus(hwnd)
+    finally:
+        for tid in attached:
+            user32.AttachThreadInput(current, tid, False)
+    return user32.GetForegroundWindow() == hwnd
+
+
+def _focus_alt_tap(hwnd: int) -> bool:
+    """A lone ALT press makes Windows treat us as the input owner."""
+    user32.keybd_event(VK_MENU, 0, 0, 0)
+    try:
+        user32.SetForegroundWindow(hwnd)
+    finally:
+        user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
+    return user32.GetForegroundWindow() == hwnd
+
+
+def focus_window(hwnd: int) -> bool:
+    """Bring a window to the foreground, trying progressively stronger tricks."""
+    root = user32.GetAncestor(hwnd, GA_ROOT) or hwnd
+    if not user32.IsWindow(root):
+        return False
+    if user32.GetForegroundWindow() == root:
+        return True
+    if user32.IsIconic(root):
+        user32.ShowWindow(root, SW_RESTORE)
+    else:
+        user32.ShowWindow(root, SW_SHOW)
+
+    if user32.SetForegroundWindow(root) and user32.GetForegroundWindow() == root:
+        return True
+    for attempt in (_focus_attached, _focus_alt_tap):
+        try:
+            if attempt(root):
+                log.info("focused hwnd=%s via %s", root, attempt.__name__)
+                return True
+        except OSError:
+            log.debug("%s failed", attempt.__name__, exc_info=True)
+    switch = getattr(user32, "SwitchToThisWindow", None)
+    if switch is not None:
+        switch(root, True)
+    # Windows can complete the switch a few milliseconds later; don't report a
+    # failure while it is still happening.
+    deadline = time.monotonic() + 0.15
+    while time.monotonic() < deadline:
+        if user32.GetForegroundWindow() == root:
+            return True
+        time.sleep(0.01)
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Settings
+# ---------------------------------------------------------------------------
+
+
+def _config_candidates() -> list[str]:
+    appdata = os.environ.get("APPDATA") or os.path.expanduser("~")
+    return [
+        os.path.join(APP_DIR, CONFIG_NAME),
+        os.path.join(appdata, "DCSFocus", CONFIG_NAME),
+    ]
+
+
+def config_path() -> str:
+    for path in _config_candidates():
+        if os.path.exists(path):
+            return path
+    return _config_candidates()[0]
+
+
+def load_settings() -> dict:
+    settings = dict(DEFAULT_SETTINGS)
+    path = config_path()
+    if not os.path.exists(path):
+        return settings
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            stored = json.load(handle)
+        if isinstance(stored, dict):
+            settings.update({key: stored[key] for key in DEFAULT_SETTINGS if key in stored})
+    except (OSError, ValueError):
+        log.exception("could not read %s, using defaults", path)
+    return settings
+
+
+def save_settings(settings: dict) -> bool:
+    """Write settings next to the script, falling back to %APPDATA%."""
+    payload = json.dumps(settings, indent=2, ensure_ascii=False) + "\n"
+    for path in _config_candidates():
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            temp = path + ".tmp"
+            with open(temp, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+            os.replace(temp, path)
+            return True
+        except OSError:
+            log.debug("could not write %s", path, exc_info=True)
+    log.error("could not save settings anywhere")
+    return False
+
+
+def validate_settings(settings: dict) -> str | None:
+    if not str(settings.get("device_guid", "")).strip():
+        return "Choose your controller in the Controller box (or press Learn to pick it automatically)."
+    try:
+        button = int(settings.get("button", 0))
+    except (TypeError, ValueError):
+        return "The button number must be a whole number between 1 and 128."
+    if not 1 <= button <= 128:
+        return "The button number must be between 1 and 128."
+    if not str(settings.get("process_match", "")).strip() and not str(
+        settings.get("title_match", "")
+    ).strip():
+        return "Set the target first: pick the DCS window, or type its process name."
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Watcher thread
+# ---------------------------------------------------------------------------
+
+
+class Watcher(threading.Thread):
+    """Polls the chosen controller and focuses DCS on the button's rising edge."""
+
+    def __init__(self, settings: dict):
+        super().__init__(name="dcs-focus-watcher", daemon=True)
+        self._lock = threading.Lock()
+        self._settings = dict(settings)
+        self._mode = "idle"  # idle | monitor | learn
+        self._stop_event = threading.Event()
+        self._previous: dict[str, Reading] = {}
+        self._pending: dict[str, int] = {}
+        self._settle_until: dict[str, float] = {}
+        self._axis_reference: dict[str, tuple[int, ...]] = {}
+        self._axis_ready_at = 0.0
+        self._failures: dict[str, int] = {}
+        self._next_attach = 0.0
+        self._last_status = ""
+        self.events: queue.Queue = queue.Queue()
+
+    # -- state ------------------------------------------------------------
+    def _state(self) -> tuple[str, dict]:
+        with self._lock:
+            return self._mode, dict(self._settings)
+
+    @property
+    def mode(self) -> str:
+        return self._state()[0]
+
+    def set_settings(self, settings: dict) -> None:
+        with self._lock:
+            self._settings = dict(settings)
+            self._previous = {}
+            self._pending = {}
+            self._axis_reference = {}
+            self._failures = {}
+
+    def set_mode(self, mode: str) -> None:
+        with self._lock:
+            self._mode = mode
+            self._previous = {}
+            self._pending = {}
+            self._axis_reference = {}
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+    # -- loop -------------------------------------------------------------
+    def run(self) -> None:
+        _ensure_com()
+        controllers = ControllerSet()
+        try:
+            while not self._stop_event.wait(self._interval()):
+                try:
+                    mode, settings = self._state()
+                    self._iterate(controllers, mode, settings)
+                except Exception:
+                    log.exception("watcher tick failed")
+                    self._stop_event.wait(0.5)
+        finally:
+            controllers.close()
+
+    def _interval(self) -> float:
+        _, settings = self._state()
+        try:
+            milliseconds = int(settings.get("poll_ms", 15))
+        except (TypeError, ValueError):
+            milliseconds = 15
+        return max(5, min(200, milliseconds)) / 1000.0
+
+    def _iterate(self, controllers: ControllerSet, mode: str, settings: dict) -> None:
+        if mode == "idle":
+            self._previous.clear()
+            return
+        guid = str(settings.get("device_guid") or "")
+        if mode == "monitor" and not guid:
+            self._status("Choose your controller, then press Start monitoring.")
+            return
+
+        watch_axes = mode == "monitor" and bool(settings.get("focus_on_axis"))
+        now = time.monotonic()
+        if now >= self._next_attach:
+            if mode == "learn" or watch_axes:
+                controllers.attach_all()
+            else:
+                controllers.attach(guid)
+            self._next_attach = now + 3.0
+
+        readings = (
+            controllers.poll_all()
+            if mode == "learn" or watch_axes
+            else {guid: controllers.poll(guid)}
+        )
+        self._process_masks(controllers, mode, settings, readings)
+
+    def _process_masks(self, controllers: ControllerSet, mode: str, settings: dict, readings: dict) -> None:
+        guid = str(settings.get("device_guid") or "")
+        edges: dict[str, int] = {}
+        now = time.monotonic()
+        for device_guid, reading in readings.items():
+            if reading is None:
+                self._previous.pop(device_guid, None)
+                self._pending.pop(device_guid, None)
+                self._axis_reference.pop(device_guid, None)
+                failures = self._failures.get(device_guid, 0) + 1
+                self._failures[device_guid] = failures
+                if failures > 40:  # ~0.6 s of silence: drop it, attach again later
+                    controllers.release(device_guid)
+                    self._failures[device_guid] = 0
+                continue
+            self._failures[device_guid] = 0
+            previous = self._previous.get(device_guid)
+            self._previous[device_guid] = reading
+            if previous is None:
+                # Freshly attached: let the device settle before honouring presses.
+                self._settle_until[device_guid] = now + SETTLE_SECONDS
+                self._pending[device_guid] = 0
+                self._axis_reference[device_guid] = reading.axes
+                continue
+            fresh = reading.buttons & (~previous.buttons & BUTTON_MASK)
+            # A press only counts once it survives a second poll (~15 ms), which
+            # filters the phantom edges some drivers emit right after acquisition.
+            confirmed = self._pending.get(device_guid, 0) & reading.buttons
+            self._pending[device_guid] = fresh
+            if now < self._settle_until.get(device_guid, 0.0):
+                continue
+            if confirmed:
+                edges[device_guid] = confirmed
+
+        if mode == "monitor" and not controllers.attached(guid):
+            self._status("Controller not detected — waiting for it to appear.")
+            return
+        if not edges and not any(reading is not None for reading in readings.values()):
+            self._status("Controller is disconnected or in use — retrying.")
+            return
+
+        if mode == "learn":
+            for device_guid, fresh in edges.items():
+                number = (fresh & -fresh).bit_length()
+                self.events.put(
+                    ("learned", {"guid": device_guid, "button": number, "name": controllers.name(device_guid)})
+                )
+                return
+            return
+
+        try:
+            button = int(settings.get("button", 1))
+        except (TypeError, ValueError):
+            button = 1
+        if edges.get(guid, 0) & (1 << (button - 1)):
+            self._focus(settings, reason="button")
+            return
+        if mode == "monitor" and settings.get("focus_on_axis"):
+            self._check_axes(controllers, readings, now, settings)
+
+    def _check_axes(self, controllers: ControllerSet, readings: dict, now: float, settings: dict) -> None:
+        """Focus DCS when any axis moved beyond its deadzone (rate limited)."""
+        moved = False
+        for device_guid, reading in readings.items():
+            if reading is None:
+                continue
+            reference = self._axis_reference.get(device_guid)
+            if reference is None or len(reference) != len(reading.axes):
+                self._axis_reference[device_guid] = reading.axes
+                continue
+            steps = controllers.axis_steps(device_guid)
+            if any(
+                step and abs(value - base) >= step
+                for value, base, step in zip(reading.axes, reference, steps)
+            ):
+                moved = True
+                self._axis_reference[device_guid] = reading.axes
+        if not moved or now < self._axis_ready_at:
+            return
+        self._axis_ready_at = now + AXIS_COOLDOWN_SECONDS
+        self._focus(settings, reason="axis", quiet=True)
+
+    def _status(self, message: str, repeatable: bool = False) -> None:
+        log.debug("status: %s", message)
+        if repeatable or message != self._last_status:
+            self._last_status = message
+            self.events.put(("status", message))
+
+    def _focus(self, settings: dict, reason: str = "button", quiet: bool = False) -> None:
+        target = find_window(settings.get("process_match", ""), settings.get("title_match", ""))
+        if target is None:
+            if not quiet:
+                self._status("DCS window not found — is DCS running?", repeatable=True)
+            return
+        foreground = user32.GetForegroundWindow()
+        if settings.get("skip_when_focused", True) and foreground == target.hwnd:
+            log.debug("%s ignored: DCS already in the foreground", reason)
+            if not quiet:
+                self._status("DCS is already in the foreground.", repeatable=True)
+            return
+        foreground_title = ""
+        if foreground:
+            buffer = ctypes.create_unicode_buffer(256)
+            user32.GetWindowTextW(foreground, buffer, 256)
+            foreground_title = buffer.value
+        log.info(
+            "%s: target hwnd=%s %r, foreground hwnd=%s %r",
+            "axis movement" if reason == "axis" else "button press",
+            target.hwnd,
+            target.title,
+            foreground,
+            foreground_title,
+        )
+        started = time.perf_counter()
+        focused = focus_window(target.hwnd)
+        elapsed = (time.perf_counter() - started) * 1000.0
+        if focused:
+            message = f"Focused {target.title} ({target.exe}) in {elapsed:.0f} ms."
+            log.info(message)
+        else:
+            message = (
+                "Windows refused to bring DCS forward. If DCS runs as administrator, "
+                "run DCS Focus as administrator too."
+            )
+            log.warning(message)
+        self.events.put(("focus", message))
+
+
+# ---------------------------------------------------------------------------
+# GUI
+# ---------------------------------------------------------------------------
+
+
+def enable_dpi_awareness() -> None:
+    try:
+        ctypes.WinDLL("shcore").SetProcessDpiAwareness(1)
+    except (OSError, AttributeError):
+        pass
+
+
+class FocusApp:
+    def __init__(self, settings: dict, watcher: Watcher):
+        import tkinter as tk
+        from tkinter import messagebox, ttk
+
+        self.tk = tk
+        self.ttk = ttk
+        self.messagebox = messagebox
+        self.watcher = watcher
+        self.settings = dict(settings)
+        self._controllers: dict[str, Controller] = {}
+        self._windows: dict[str, WindowInfo] = {}
+        self._resume_after_learn = False
+
+        self.root = tk.Tk()
+        self.root.title(APP_NAME)
+        self.root.resizable(False, False)
+        self.device_var = tk.StringVar()
+        self.button_var = tk.StringVar(value=str(settings.get("button", 1)))
+        self.process_var = tk.StringVar(value=settings.get("process_match", ""))
+        self.title_var = tk.StringVar(value=settings.get("title_match", ""))
+        self.skip_var = tk.BooleanVar(value=bool(settings.get("skip_when_focused", True)))
+        self.axis_var = tk.BooleanVar(value=bool(settings.get("focus_on_axis", False)))
+        self.autostart_var = tk.BooleanVar(value=bool(settings.get("autostart_monitor", True)))
+        self.status_var = tk.StringVar(value="Idle.")
+
+        self._build()
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.root.bind("<Escape>", lambda _event: self.cancel_learn())
+        self.refresh_devices(preselect=settings.get("device_guid", ""))
+        self.refresh_windows()
+        self._set_status("Idle. Press Start monitoring to begin.")
+        self.root.after(120, self._pump)
+        self._maybe_autostart()
+
+    # -- layout -----------------------------------------------------------
+    def _build(self) -> None:
+        tk, ttk = self.tk, self.ttk
+
+        header = ttk.Frame(self.root, padding=(14, 12, 14, 2))
+        ttk.Label(header, text=APP_NAME, font=("Segoe UI", 15, "bold")).pack(anchor="w")
+        ttk.Label(
+            header,
+            text="Press a joystick button to bring DCS World back to the foreground.",
+            foreground="#555555",
+        ).pack(anchor="w")
+        header.pack(fill="x")
+
+        controller = ttk.LabelFrame(self.root, text="Controller", padding=10)
+        controller.pack(fill="x", padx=14, pady=(10, 0))
+
+        device_row = ttk.Frame(controller)
+        device_row.pack(fill="x")
+        ttk.Label(device_row, text="Device:", width=10).pack(side="left")
+        self.device_box = ttk.Combobox(device_row, state="readonly", width=44, textvariable=self.device_var)
+        self.device_box.pack(side="left", fill="x", expand=True)
+        self.device_box.bind("<<ComboboxSelected>>", self._on_device_change)
+        ttk.Button(device_row, text="Refresh", command=self.refresh_devices).pack(side="left", padx=(8, 0))
+
+        button_row = ttk.Frame(controller)
+        button_row.pack(fill="x", pady=(8, 0))
+        ttk.Label(button_row, text="Button:", width=10).pack(side="left")
+        self.button_box = ttk.Spinbox(
+            button_row, from_=1, to=128, width=6, textvariable=self.button_var
+        )
+        self.button_box.pack(side="left")
+        self.learn_button = ttk.Button(button_row, text="Learn…", command=self.start_learn)
+        self.learn_button.pack(side="left", padx=(10, 0))
+        ttk.Label(
+            button_row,
+            text="Press Learn, then press the button — it also picks the device.",
+            foreground="#666666",
+        ).pack(side="left", padx=(10, 0))
+
+        target = ttk.LabelFrame(self.root, text="Target window", padding=10)
+        target.pack(fill="x", padx=14, pady=(10, 0))
+
+        window_row = ttk.Frame(target)
+        window_row.pack(fill="x")
+        ttk.Label(window_row, text="Window:", width=10).pack(side="left")
+        self.window_box = ttk.Combobox(window_row, state="readonly", width=44)
+        self.window_box.pack(side="left", fill="x", expand=True)
+        self.window_box.bind("<<ComboboxSelected>>", self._on_window_pick)
+        ttk.Button(window_row, text="Refresh", command=self.refresh_windows).pack(side="left", padx=(8, 0))
+
+        match_row = ttk.Frame(target)
+        match_row.pack(fill="x", pady=(8, 0))
+        ttk.Label(match_row, text="Process:", width=10).pack(side="left")
+        ttk.Entry(match_row, textvariable=self.process_var, width=20).pack(side="left")
+        ttk.Label(match_row, text="Title contains:").pack(side="left", padx=(14, 4))
+        ttk.Entry(match_row, textvariable=self.title_var, width=18).pack(side="left")
+
+        options = ttk.Frame(self.root, padding=(14, 10, 14, 0))
+        options.pack(fill="x")
+        ttk.Checkbutton(
+            options, text="Do nothing if DCS is already in the foreground", variable=self.skip_var
+        ).pack(anchor="w")
+        ttk.Checkbutton(
+            options,
+            text="Also focus when a stick/throttle axis moves",
+            variable=self.axis_var,
+        ).pack(anchor="w")
+        ttk.Checkbutton(
+            options, text="Start monitoring when the app opens", variable=self.autostart_var
+        ).pack(anchor="w")
+
+        actions = ttk.Frame(self.root, padding=(14, 10, 14, 0))
+        actions.pack(fill="x")
+        self.toggle_button = ttk.Button(
+            actions, text="Start monitoring", command=self.toggle_monitoring, width=18
+        )
+        self.toggle_button.pack(side="left")
+        ttk.Button(actions, text="Test focus", command=self.test_focus).pack(side="left", padx=(8, 0))
+        ttk.Button(actions, text="Save", command=self._on_save_clicked).pack(side="left", padx=(8, 0))
+
+        status = ttk.Label(
+            self.root,
+            textvariable=self.status_var,
+            wraplength=560,
+            justify="left",
+            foreground="#222222",
+            padding=(14, 8, 14, 12),
+        )
+        status.pack(fill="x")
+
+    # -- lookups ----------------------------------------------------------
+    def _selected_device(self) -> Controller | None:
+        return self._controllers.get(self.device_var.get())
+
+    def _device_label(self, guid: str) -> str:
+        for label, device in self._controllers.items():
+            if device.guid == guid:
+                return label
+        return "controller"
+
+    # -- population -------------------------------------------------------
+    def refresh_devices(self, preselect: str | None = None) -> None:
+        infos = list_controllers()
+        labels: dict[str, Controller] = {}
+        duplicates: dict[str, int] = {}
+        for info in infos:
+            duplicates[info.name] = duplicates.get(info.name, 0) + 1
+            suffix = "" if duplicates[info.name] == 1 else f" #{duplicates[info.name]}"
+            buttons = f"{info.buttons} buttons" if info.buttons else "buttons unknown"
+            labels[f"{info.name}{suffix} ({buttons})"] = info
+
+        wanted = preselect if preselect is not None else self.settings.get("device_guid", "")
+        if wanted and all(info.guid != wanted for info in infos):
+            saved_name = self.settings.get("device_name") or "Saved controller"
+            labels[f"{saved_name} (not connected)"] = Controller(str(wanted), saved_name, 0, 0, 0)
+
+        self._controllers = labels
+        self.device_box["values"] = list(labels)
+        label = next((text for text, info in labels.items() if info.guid == wanted), "")
+        if not label and labels:
+            label = next(iter(labels))
+        self.device_var.set(label)
+        self._sync_button_range()
+        if not infos:
+            self._set_status("No controllers found. Plug one in, then press Refresh.")
+
+    def _sync_button_range(self) -> None:
+        device = self._selected_device()
+        limit = 128 if device is None or device.buttons <= 0 else min(128, device.buttons)
+        self.button_box.configure(to=limit)
+        try:
+            value = int(self.button_var.get())
+        except ValueError:
+            value = 1
+        self.button_var.set(str(max(1, min(limit, value))))
+
+    def refresh_windows(self) -> None:
+        windows = list_windows()
+        windows.sort(key=lambda win: (win.minimized, -win.area))
+        self._windows = {win.label(): win for win in windows}
+        self.window_box["values"] = list(self._windows)
+        for label, win in self._windows.items():
+            if win.exe.lower() == self.process_var.get().strip().lower() and not self.window_box.get():
+                self.window_box.set(label)
+                break
+
+    # -- events -----------------------------------------------------------
+    def _on_device_change(self, _event=None) -> None:
+        self._sync_button_range()
+        if self.watcher.mode == "monitor":
+            self.watcher.set_settings(self._collect_settings())
+            self._set_status("Controller changed — now watching the new device.")
+        else:
+            self._set_status("Controller changed. Press Start monitoring to apply.")
+
+    def _on_window_pick(self, _event=None) -> None:
+        window = self._windows.get(self.window_box.get())
+        if window is None:
+            return
+        self.process_var.set(window.exe)
+        self.title_var.set("")
+        self._set_status(f"Will match {window.exe} (the largest window of that process).")
+
+    def _on_save_clicked(self) -> None:
+        if self._save():
+            self._set_status("Settings saved.")
+
+    def _pump(self) -> None:
+        try:
+            while True:
+                kind, payload = self.watcher.events.get_nowait()
+                if kind == "learned":
+                    self._on_learned(payload)
+                else:
+                    self._set_status(str(payload))
+        except queue.Empty:
+            pass
+        self.root.after(120, self._pump)
+
+    def _set_status(self, message: str) -> None:
+        self.status_var.set(message)
+
+    # -- actions ----------------------------------------------------------
+    def _collect_settings(self) -> dict:
+        device = self._selected_device()
+        try:
+            button = int(self.button_var.get())
+        except ValueError:
+            button = int(self.settings.get("button", 1))
+        return {
+            "device_guid": device.guid if device else str(self.settings.get("device_guid", "")),
+            "device_name": device.name if device else str(self.settings.get("device_name", "")),
+            "button": button,
+            "process_match": self.process_var.get().strip(),
+            "title_match": self.title_var.get().strip(),
+            "skip_when_focused": bool(self.skip_var.get()),
+            "focus_on_axis": bool(self.axis_var.get()),
+            "poll_ms": 15,
+            "autostart_monitor": bool(self.autostart_var.get()),
+        }
+
+    def _save(self) -> bool:
+        self.settings = self._collect_settings()
+        return save_settings(self.settings)
+
+    def toggle_monitoring(self) -> None:
+        if self.watcher.mode == "monitor":
+            self.watcher.set_mode("idle")
+            self.toggle_button.configure(text="Start monitoring")
+            self._set_status("Monitoring stopped.")
+            return
+        settings = self._collect_settings()
+        problem = validate_settings(settings)
+        if problem:
+            self.messagebox.showwarning(APP_NAME, problem, parent=self.root)
+            return
+        self.watcher.set_settings(settings)
+        self.watcher.set_mode("monitor")
+        self._save()
+        self.toggle_button.configure(text="Stop monitoring")
+        self._set_status(
+            f"Watching {self._device_label(settings['device_guid'])} button {settings['button']}"
+            f"{' or any axis movement' if settings['focus_on_axis'] else ''}. "
+            f"Target: {settings['process_match'] or settings['title_match']}."
+        )
+
+    def start_learn(self) -> None:
+        self._resume_after_learn = self.watcher.mode == "monitor"
+        self.watcher.set_mode("learn")
+        self.learn_button.configure(state="disabled", text="Listening…")
+        self._set_status("Press the joystick button you want to use. (Esc to cancel)")
+
+    def cancel_learn(self) -> None:
+        if self.watcher.mode != "learn":
+            return
+        self.learn_button.configure(state="normal", text="Learn…")
+        self.watcher.set_mode("monitor" if self._resume_after_learn else "idle")
+        self._set_status("Learn cancelled.")
+
+    def _on_learned(self, payload: dict) -> None:
+        guid = str(payload.get("guid", ""))
+        number = int(payload.get("button", 1))
+        name = str(payload.get("name", "controller"))
+        self.learn_button.configure(state="normal", text="Learn…")
+        self.settings["device_guid"] = guid
+        self.settings["device_name"] = name
+        self.refresh_devices(preselect=guid)
+        self.button_var.set(str(number))
+        self._save()
+        self.watcher.set_mode("monitor" if self._resume_after_learn else "idle")
+        if self.watcher.mode == "monitor":
+            self.watcher.set_settings(self._collect_settings())
+        self._set_status(f"Learned button {number} on {name}.")
+
+    def test_focus(self) -> None:
+        window = find_window(self.process_var.get().strip(), self.title_var.get().strip())
+        if window is None:
+            self._set_status("No matching window found. Start DCS, then press Refresh.")
+            return
+        focused = focus_window(window.hwnd)
+        if focused:
+            self._set_status(f"Focused {window.title}.")
+        else:
+            self._set_status(
+                "Windows refused to bring the window forward. If DCS runs as "
+                "administrator, run DCS Focus as administrator too."
+            )
+
+    def _maybe_autostart(self) -> None:
+        if not self.autostart_var.get():
+            return
+        settings = self._collect_settings()
+        if validate_settings(settings):
+            return
+        self.watcher.set_settings(settings)
+        self.watcher.set_mode("monitor")
+        self.toggle_button.configure(text="Stop monitoring")
+        self._set_status(
+            f"Monitoring {self._device_label(settings['device_guid'])} button "
+            f"{settings['button']}"
+            f"{' or any axis movement' if settings['focus_on_axis'] else ''}"
+            ". Press it to focus DCS."
+        )
+
+    # -- shutdown ---------------------------------------------------------
+    def on_close(self) -> None:
+        self._save()
+        self.watcher.set_mode("idle")
+        self.root.destroy()
+
+    def run(self) -> None:
+        self.root.mainloop()
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def setup_logging() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if stream is not None:
+                stream.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
+        except (AttributeError, ValueError):
+            pass
+    formatter = logging.Formatter("%(asctime)s %(levelname)-7s %(message)s")
+    handlers: list[logging.Handler] = []
+    try:
+        handlers.append(
+            logging.handlers.RotatingFileHandler(
+                os.path.join(APP_DIR, LOG_NAME), maxBytes=256_000, backupCount=1, encoding="utf-8"
+            )
+        )
+    except OSError:
+        pass
+    if sys.stderr is not None:
+        handlers.append(logging.StreamHandler())
+    for handler in handlers:
+        handler.setFormatter(formatter)
+        log.addHandler(handler)
+    log.setLevel(logging.INFO)
+
+
+def print_controllers() -> None:
+    controllers = list_controllers()
+    if not controllers:
+        print("No controllers found.")
+        return
+    print("Controllers:")
+    for controller in controllers:
+        print(
+            f"  {controller.name}  ({controller.buttons} buttons, "
+            f"{controller.axes} axes, {controller.povs} POVs)"
+        )
+        print(f"    guid {controller.guid}")
+
+
+def print_windows() -> None:
+    windows = [win for win in list_windows() if win.area > 0]
+    windows.sort(key=lambda win: -win.area)
+    if not windows:
+        print("No visible windows found.")
+        return
+    print("Open windows (largest first):")
+    for win in windows:
+        print(f"  hwnd={win.hwnd:<10} {win.exe:<28} {win.title}")
+
+
+def watch_controllers() -> int:
+    controllers = ControllerSet()
+    if not controllers.open():
+        print("DirectInput is unavailable on this system.")
+        return 1
+    try:
+        infos = controllers.enumerate()
+        if not infos:
+            print("No controllers found.")
+            return 1
+        print("Controllers:")
+        for info in infos:
+            print(f"  {info.name}  ({info.buttons} buttons)")
+        controllers.attach_all()
+        print("Press buttons now (Ctrl+C to quit).", flush=True)
+        time.sleep(SETTLE_SECONDS)
+        previous: dict[str, int] = {}
+        pending: dict[str, int] = {}
+        while True:
+            for guid, reading in controllers.poll_all().items():
+                if reading is None:
+                    continue
+                if guid not in previous:
+                    previous[guid] = reading.buttons
+                    continue
+                fresh = reading.buttons & (~previous[guid] & BUTTON_MASK)
+                confirmed = pending.get(guid, 0) & reading.buttons
+                pending[guid] = fresh
+                previous[guid] = reading.buttons
+                while confirmed:
+                    bit = confirmed & -confirmed
+                    print(
+                        f"{time.strftime('%H:%M:%S')}  {controllers.name(guid)}  "
+                        f"button {bit.bit_length()}",
+                        flush=True,
+                    )
+                    confirmed ^= bit
+            time.sleep(0.01)
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        controllers.close()
+
+
+def run_headless(watcher: Watcher, settings: dict) -> int:
+    problem = validate_settings(settings)
+    if problem:
+        log.error("cannot start: %s", problem)
+        return 2
+    watcher.set_mode("monitor")
+    log.info(
+        "headless monitoring: %s button %s -> %s",
+        settings.get("device_name") or settings.get("device_guid"),
+        settings["button"],
+        settings.get("process_match") or settings.get("title_match"),
+    )
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        watcher.set_mode("idle")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Focus DCS World with a joystick button.")
+    parser.add_argument("--list", action="store_true", help="list controllers and open windows")
+    parser.add_argument("--watch", action="store_true", help="print joystick buttons while pressed")
+    parser.add_argument("--headless", action="store_true", help="monitor with saved settings, no GUI")
+    parser.add_argument("--device", help="controller GUID override")
+    parser.add_argument("--button", type=int, help="button number override")
+    parser.add_argument("--process", help="process name to match, e.g. DCS.exe")
+    parser.add_argument("--title", help="window title substring to match")
+    parser.add_argument("--verbose", action="store_true", help="also log debug details")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    setup_logging()
+    if args.verbose:
+        log.setLevel(logging.DEBUG)
+    settings = load_settings()
+    if args.device is not None:
+        settings["device_guid"] = args.device
+    if args.button is not None:
+        settings["button"] = args.button
+    if args.process is not None:
+        settings["process_match"] = args.process
+    if args.title is not None:
+        settings["title_match"] = args.title
+
+    if args.list:
+        print_controllers()
+        print()
+        print_windows()
+        return 0
+    if args.watch:
+        return watch_controllers()
+
+    watcher = Watcher(settings)
+    watcher.start()
+    if args.headless:
+        return run_headless(watcher, settings)
+
+    enable_dpi_awareness()
+    app = FocusApp(settings, watcher)
+    app.run()
+    watcher.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
