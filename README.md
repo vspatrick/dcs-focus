@@ -15,6 +15,9 @@ portable exe, no Python needed.
   your controllers is which.
 - Optional **axis trigger**: moving the stick (or any other axis) also brings DCS
   forward, with an 8% deadzone and a cooldown so drift and flying don't spam it.
+- **Startup launcher**: a user-managed list of programs (SimShaker, OpenTrack, voice
+  chat…) started in order when DCS Focus opens, with a configurable delay (2000 ms by
+  default) before each one, skipping anything already running.
 - Targets DCS by process name (`DCS.exe`), so it survives DCS updates and title changes.
 - Restores DCS if it is minimized, and does nothing when DCS is already in front.
 - Pure Python standard library — no `pip install`, no service, no background tray app.
@@ -59,6 +62,25 @@ Rebuild after changing `dcs_focus.py` by running `build-exe.bat` again (it regen
 If you also want the stick to bring DCS back, tick **Also focus when a stick/throttle
 axis moves**. It listens to every connected controller, so the stick triggers even when
 the button lives on the throttle (or on a vJoy device).
+
+## Start programs with DCS Focus
+
+*Programs to start when DCS Focus opens* is a launcher for companion tools:
+
+- **Add…** picks an `.exe`, `.bat`, `.cmd` or `.lnk` and asks for optional arguments.
+- **Edit…** changes the arguments, **Remove** deletes, **Up/Down** set the start order.
+- **Delay** is the wait before each program (2000 ms by default; 0 starts them back to
+  back). Every program waits its own delay, so entry 3 starts `3 × delay` after launch.
+- **Skip programs that are already running** checks the process list by executable name
+  and leaves an already-running copy alone.
+
+The list runs once, at app start, in parallel with the joystick monitoring — starting
+DCS Focus at login therefore starts your tools too. Shortcuts (`.lnk`) are launched
+through the shell, so the running-check cannot see their target; use the `.exe` when
+you want the skip behaviour.
+
+Programs that open a window will take the foreground as they start; background tools
+(SimShaker, OpenTrack, voice chat) usually don't.
 
 Now alt-tab to anything and press your button: DCS comes forward. Other apps are
 unaffected — only this process listens for that button.

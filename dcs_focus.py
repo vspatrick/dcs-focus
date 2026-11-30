@@ -21,7 +21,9 @@ import logging
 import logging.handlers
 import os
 import queue
+import shlex
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -45,6 +47,9 @@ DEFAULT_SETTINGS = {
     "title_match": "",
     "skip_when_focused": True,
     "focus_on_axis": False,
+    "start_programs": [],
+    "program_delay_ms": 2000,
+    "skip_running_programs": True,
     "poll_ms": 15,
     "autostart_monitor": True,
 }
@@ -835,6 +840,119 @@ def focus_window(hwnd: int) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Companion programs (started when DCS Focus opens)
+# ---------------------------------------------------------------------------
+
+TH32CS_SNAPPROCESS = 0x00000002
+
+
+class PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.c_size_t),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", wintypes.LONG),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", wintypes.WCHAR * 260),
+    ]
+
+
+kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+kernel32.Process32FirstW.restype = wintypes.BOOL
+kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+kernel32.Process32NextW.restype = wintypes.BOOL
+
+
+def running_process_names() -> set[str]:
+    """Lower-case executable names of all running processes."""
+    snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snapshot or snapshot == ctypes.c_void_p(-1).value:
+        return set()
+    names: set[str] = set()
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(entry)
+        more = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
+        while more:
+            names.add((entry.szExeFile or "").lower())
+            more = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
+    finally:
+        kernel32.CloseHandle(snapshot)
+    return names
+
+
+def split_arguments(text: str) -> list[str]:
+    if not (text or "").strip():
+        return []
+    try:
+        parts = shlex.split(text, posix=False)
+    except ValueError:
+        parts = text.split()
+    return [part[1:-1] if len(part) >= 2 and part[0] == part[-1] == '"' else part for part in parts]
+
+
+def launch_program(entry: dict) -> None:
+    """Start one program from the list."""
+    path = str(entry.get("path", "")).strip()
+    if not path:
+        raise ValueError("no path set")
+    if not os.path.exists(path):
+        raise FileNotFoundError(path)
+    arguments = split_arguments(str(entry.get("args", "")))
+    suffix = os.path.splitext(path)[1].lower()
+    working_dir = os.path.dirname(path) or None
+    if suffix in (".lnk", ".url"):
+        os.startfile(path)  # shortcuts have to go through the shell
+        return
+    if suffix in (".bat", ".cmd"):
+        subprocess.Popen(["cmd", "/c", path, *arguments], cwd=working_dir, close_fds=True)
+        return
+    subprocess.Popen([path, *arguments], cwd=working_dir, close_fds=True)
+
+
+class ProgramLauncher(threading.Thread):
+    """Starts the configured programs in order, waiting between each one."""
+
+    def __init__(self, entries: list, delay_ms: int, skip_running: bool, events=None):
+        super().__init__(name="program-launcher", daemon=True)
+        self._entries = [dict(entry) for entry in entries if entry.get("path")]
+        self._delay = max(0, int(delay_ms)) / 1000.0
+        self._skip_running = skip_running
+        self._events = events
+
+    def _status(self, message: str) -> None:
+        log.info(message)
+        if self._events is not None:
+            self._events.put(("status", message))
+
+    def run(self) -> None:
+        if not self._entries:
+            return
+        log.info("launching %d program(s), %d ms apart", len(self._entries), int(self._delay * 1000))
+        for entry in self._entries:
+            time.sleep(self._delay)
+            path = str(entry.get("path", ""))
+            label = str(entry.get("name") or os.path.basename(path) or "program")
+            executable = os.path.basename(path).lower()
+            if self._skip_running and executable and executable in running_process_names():
+                self._status(f"{label} is already running — skipped.")
+                continue
+            try:
+                launch_program(entry)
+                self._status(f"Started {label}.")
+            except Exception as error:
+                log.warning("could not start %s: %s", label, error)
+                if self._events is not None:
+                    self._events.put(("status", f"Could not start {label}: {error}"))
+
+
+# ---------------------------------------------------------------------------
 # Settings
 # ---------------------------------------------------------------------------
 
@@ -1144,16 +1262,21 @@ def enable_dpi_awareness() -> None:
 class FocusApp:
     def __init__(self, settings: dict, watcher: Watcher):
         import tkinter as tk
-        from tkinter import messagebox, ttk
+        from tkinter import filedialog, messagebox, simpledialog, ttk
 
         self.tk = tk
         self.ttk = ttk
         self.messagebox = messagebox
+        self.filedialog = filedialog
+        self.simpledialog = simpledialog
         self.watcher = watcher
         self.settings = dict(settings)
         self._controllers: dict[str, Controller] = {}
         self._windows: dict[str, WindowInfo] = {}
         self._resume_after_learn = False
+        self.programs = [
+            dict(entry) for entry in settings.get("start_programs", []) if entry.get("path")
+        ]
 
         self.root = tk.Tk()
         self.root.title(APP_NAME)
@@ -1165,6 +1288,10 @@ class FocusApp:
         self.skip_var = tk.BooleanVar(value=bool(settings.get("skip_when_focused", True)))
         self.axis_var = tk.BooleanVar(value=bool(settings.get("focus_on_axis", False)))
         self.autostart_var = tk.BooleanVar(value=bool(settings.get("autostart_monitor", True)))
+        self.delay_var = tk.StringVar(value=str(settings.get("program_delay_ms", 2000)))
+        self.skip_running_var = tk.BooleanVar(
+            value=bool(settings.get("skip_running_programs", True))
+        )
         self.status_var = tk.StringVar(value="Idle.")
 
         self._build()
@@ -1172,6 +1299,7 @@ class FocusApp:
         self.root.bind("<Escape>", lambda _event: self.cancel_learn())
         self.refresh_devices(preselect=settings.get("device_guid", ""))
         self.refresh_windows()
+        self._refresh_program_list()
         self._set_status("Idle. Press Start monitoring to begin.")
         self.root.after(120, self._pump)
         self._maybe_autostart()
@@ -1232,6 +1360,48 @@ class FocusApp:
         ttk.Entry(match_row, textvariable=self.process_var, width=20).pack(side="left")
         ttk.Label(match_row, text="Title contains:").pack(side="left", padx=(14, 4))
         ttk.Entry(match_row, textvariable=self.title_var, width=18).pack(side="left")
+
+        programs = ttk.LabelFrame(self.root, text="Programs to start when DCS Focus opens", padding=10)
+        programs.pack(fill="x", padx=14, pady=(10, 0))
+
+        self.programs_box = tk.Listbox(
+            programs, height=4, activestyle="none", exportselection=False, font=("Segoe UI", 9)
+        )
+        self.programs_box.pack(fill="x", side="top")
+
+        program_buttons = ttk.Frame(programs)
+        program_buttons.pack(fill="x", pady=(6, 0))
+        ttk.Button(program_buttons, text="Add…", command=self.add_program, width=8).pack(side="left")
+        ttk.Button(program_buttons, text="Edit…", command=self.edit_program, width=8).pack(
+            side="left", padx=(6, 0)
+        )
+        ttk.Button(program_buttons, text="Remove", command=self.remove_program, width=9).pack(
+            side="left", padx=(6, 0)
+        )
+        ttk.Button(program_buttons, text="Up", command=lambda: self.move_program(-1), width=5).pack(
+            side="left", padx=(6, 0)
+        )
+        ttk.Button(program_buttons, text="Down", command=lambda: self.move_program(1), width=6).pack(
+            side="left", padx=(6, 0)
+        )
+
+        delay_row = ttk.Frame(programs)
+        delay_row.pack(fill="x", pady=(6, 0))
+        ttk.Label(delay_row, text="Delay:").pack(side="left")
+        ttk.Spinbox(
+            delay_row,
+            from_=0,
+            to=60000,
+            increment=100,
+            width=7,
+            textvariable=self.delay_var,
+        ).pack(side="left", padx=(6, 4))
+        ttk.Label(delay_row, text="ms before each program").pack(side="left")
+        ttk.Checkbutton(
+            delay_row,
+            text="Skip programs that are already running",
+            variable=self.skip_running_var,
+        ).pack(side="left", padx=(18, 0))
 
         options = ttk.Frame(self.root, padding=(14, 10, 14, 0))
         options.pack(fill="x")
@@ -1343,6 +1513,90 @@ class FocusApp:
         if self._save():
             self._set_status("Settings saved.")
 
+    # -- companion programs -----------------------------------------------
+    def _refresh_program_list(self) -> None:
+        self.programs_box.delete(0, self.tk.END)
+        for entry in self.programs:
+            path = entry.get("path", "")
+            name = entry.get("name") or os.path.basename(path)
+            text = f"{name}    {path}"
+            if entry.get("args"):
+                text += f"  {entry['args']}"
+            self.programs_box.insert(self.tk.END, text)
+
+    def _selected_program(self) -> int | None:
+        selection = self.programs_box.curselection()
+        return selection[0] if selection else None
+
+    def add_program(self) -> None:
+        path = self.filedialog.askopenfilename(
+            parent=self.root,
+            title="Choose a program to start",
+            filetypes=[("Programs", "*.exe *.bat *.cmd *.lnk"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        path = os.path.normpath(path)
+        arguments = self.simpledialog.askstring(
+            "Arguments",
+            f"Arguments for {os.path.basename(path)} (optional):",
+            parent=self.root,
+        )
+        if arguments is None:
+            return
+        self.programs.append(
+            {"name": os.path.basename(path), "path": path, "args": arguments.strip()}
+        )
+        self._refresh_program_list()
+        self.programs_box.selection_clear(0, self.tk.END)
+        self.programs_box.selection_set(self.tk.END)
+        self._save()
+
+    def edit_program(self) -> None:
+        index = self._selected_program()
+        if index is None:
+            return
+        entry = self.programs[index]
+        arguments = self.simpledialog.askstring(
+            "Arguments",
+            f"Arguments for {entry.get('name') or os.path.basename(entry['path'])}:",
+            parent=self.root,
+            initialvalue=entry.get("args", ""),
+        )
+        if arguments is None:
+            return
+        entry["args"] = arguments.strip()
+        self._refresh_program_list()
+        self.programs_box.selection_set(index)
+        self._save()
+
+    def remove_program(self) -> None:
+        index = self._selected_program()
+        if index is None:
+            return
+        del self.programs[index]
+        self._refresh_program_list()
+        self._save()
+
+    def move_program(self, offset: int) -> None:
+        index = self._selected_program()
+        if index is None:
+            return
+        target = index + offset
+        if not 0 <= target < len(self.programs):
+            return
+        self.programs[index], self.programs[target] = self.programs[target], self.programs[index]
+        self._refresh_program_list()
+        self.programs_box.selection_set(target)
+        self._save()
+
+    def _program_delay(self) -> int:
+        try:
+            value = int(self.delay_var.get())
+        except ValueError:
+            value = int(self.settings.get("program_delay_ms", 2000))
+        return max(0, min(60000, value))
+
     def _pump(self) -> None:
         try:
             while True:
@@ -1373,6 +1627,9 @@ class FocusApp:
             "title_match": self.title_var.get().strip(),
             "skip_when_focused": bool(self.skip_var.get()),
             "focus_on_axis": bool(self.axis_var.get()),
+            "start_programs": [dict(entry) for entry in self.programs],
+            "program_delay_ms": self._program_delay(),
+            "skip_running_programs": bool(self.skip_running_var.get()),
             "poll_ms": 15,
             "autostart_monitor": bool(self.autostart_var.get()),
         }
@@ -1629,6 +1886,16 @@ def main(argv: list[str] | None = None) -> int:
 
     watcher = Watcher(settings)
     watcher.start()
+
+    programs = settings.get("start_programs") or []
+    if programs:
+        ProgramLauncher(
+            programs,
+            settings.get("program_delay_ms", 2000),
+            bool(settings.get("skip_running_programs", True)),
+            watcher.events,
+        ).start()
+
     if args.headless:
         return run_headless(watcher, settings)
 
