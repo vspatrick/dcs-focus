@@ -63,6 +63,9 @@ If you also want the stick to bring DCS back, tick **Also focus when a stick/thr
 axis moves**. It listens to every connected controller, so the stick triggers even when
 the button lives on the throttle (or on a vJoy device).
 
+**Focus when a joystick button is pressed** can be unticked to run axis-only (or to pause
+the button trigger); at least one of the two triggers must stay enabled.
+
 ## Start programs with DCS Focus
 
 *Programs to start when DCS Focus opens* is a launcher for companion tools:
@@ -123,10 +126,10 @@ Diagnostics and focus results are written to `dcs_focus.log` (rotated, max ~256 
   change of more than 8% of that axis' range counts as input. Triggers are rate
   limited to one per 1.2 s, and while DCS is already focused every axis is ignored
   silently (so flying never touches the foreground).
-- On the rising edge of your button (or an axis move) the app enumerates top-level
-  windows, matches them by process name (and optionally a title substring), and
-  prefers the largest, non-minimized match — DCS shows a small splash window from the
-  same process.
+- On the rising edge of your button (when that trigger is enabled), or on an axis move,
+  the app enumerates top-level windows, matches them by process name (and optionally a
+  title substring), and prefers the largest, non-minimized match — DCS shows a small
+  splash window from the same process.
 - Bringing a window forward is attempted in escalating steps: `SetForegroundWindow`,
   then `AttachThreadInput` + `BringWindowToTop`, then an ALT-tap unlock, then
   `SwitchToThisWindow`, with a short grace period before it reports failure.

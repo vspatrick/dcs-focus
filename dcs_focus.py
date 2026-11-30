@@ -46,6 +46,7 @@ DEFAULT_SETTINGS = {
     "process_match": "DCS.exe",
     "title_match": "",
     "skip_when_focused": True,
+    "focus_on_button": True,
     "focus_on_axis": False,
     "start_programs": [],
     "program_delay_ms": 2000,
@@ -1004,9 +1005,20 @@ def save_settings(settings: dict) -> bool:
     return False
 
 
+def describe_triggers(settings: dict) -> str:
+    parts = []
+    if settings.get("focus_on_button", True):
+        parts.append(f"button {settings.get('button', 1)}")
+    if settings.get("focus_on_axis"):
+        parts.append("any axis movement")
+    return " or ".join(parts) if parts else "no trigger"
+
+
 def validate_settings(settings: dict) -> str | None:
     if not str(settings.get("device_guid", "")).strip():
         return "Choose your controller in the Controller box (or press Learn to pick it automatically)."
+    if not settings.get("focus_on_button", True) and not settings.get("focus_on_axis", False):
+        return "Enable at least one trigger: a joystick button or axis movement."
     try:
         button = int(settings.get("button", 0))
     except (TypeError, ValueError):
@@ -1169,14 +1181,16 @@ class Watcher(threading.Thread):
                 return
             return
 
-        try:
-            button = int(settings.get("button", 1))
-        except (TypeError, ValueError):
-            button = 1
-        if edges.get(guid, 0) & (1 << (button - 1)):
-            self._focus(settings, reason="button")
-            return
-        if mode == "monitor" and settings.get("focus_on_axis"):
+        triggered = False
+        if settings.get("focus_on_button", True):
+            try:
+                button = int(settings.get("button", 1))
+            except (TypeError, ValueError):
+                button = 1
+            if edges.get(guid, 0) & (1 << (button - 1)):
+                self._focus(settings, reason="button")
+                triggered = True
+        if settings.get("focus_on_axis") and not triggered:
             self._check_axes(controllers, readings, now, settings)
 
     def _check_axes(self, controllers: ControllerSet, readings: dict, now: float, settings: dict) -> None:
@@ -1286,6 +1300,7 @@ class FocusApp:
         self.process_var = tk.StringVar(value=settings.get("process_match", ""))
         self.title_var = tk.StringVar(value=settings.get("title_match", ""))
         self.skip_var = tk.BooleanVar(value=bool(settings.get("skip_when_focused", True)))
+        self.button_focus_var = tk.BooleanVar(value=bool(settings.get("focus_on_button", True)))
         self.axis_var = tk.BooleanVar(value=bool(settings.get("focus_on_axis", False)))
         self.autostart_var = tk.BooleanVar(value=bool(settings.get("autostart_monitor", True)))
         self.delay_var = tk.StringVar(value=str(settings.get("program_delay_ms", 2000)))
@@ -1407,6 +1422,11 @@ class FocusApp:
         options.pack(fill="x")
         ttk.Checkbutton(
             options, text="Do nothing if DCS is already in the foreground", variable=self.skip_var
+        ).pack(anchor="w")
+        ttk.Checkbutton(
+            options,
+            text="Focus when a joystick button is pressed",
+            variable=self.button_focus_var,
         ).pack(anchor="w")
         ttk.Checkbutton(
             options,
@@ -1626,6 +1646,7 @@ class FocusApp:
             "process_match": self.process_var.get().strip(),
             "title_match": self.title_var.get().strip(),
             "skip_when_focused": bool(self.skip_var.get()),
+            "focus_on_button": bool(self.button_focus_var.get()),
             "focus_on_axis": bool(self.axis_var.get()),
             "start_programs": [dict(entry) for entry in self.programs],
             "program_delay_ms": self._program_delay(),
@@ -1654,9 +1675,9 @@ class FocusApp:
         self._save()
         self.toggle_button.configure(text="Stop monitoring")
         self._set_status(
-            f"Watching {self._device_label(settings['device_guid'])} button {settings['button']}"
-            f"{' or any axis movement' if settings['focus_on_axis'] else ''}. "
-            f"Target: {settings['process_match'] or settings['title_match']}."
+            f"Watching {self._device_label(settings['device_guid'])} "
+            f"{describe_triggers(settings)}. Target: "
+            f"{settings['process_match'] or settings['title_match']}."
         )
 
     def start_learn(self) -> None:
@@ -1711,10 +1732,9 @@ class FocusApp:
         self.watcher.set_mode("monitor")
         self.toggle_button.configure(text="Stop monitoring")
         self._set_status(
-            f"Monitoring {self._device_label(settings['device_guid'])} button "
-            f"{settings['button']}"
-            f"{' or any axis movement' if settings['focus_on_axis'] else ''}"
-            ". Press it to focus DCS."
+            f"Monitoring {self._device_label(settings['device_guid'])} "
+            f"{describe_triggers(settings)}. Target: "
+            f"{settings['process_match'] or settings['title_match']}."
         )
 
     # -- shutdown ---------------------------------------------------------
@@ -1833,9 +1853,9 @@ def run_headless(watcher: Watcher, settings: dict) -> int:
         return 2
     watcher.set_mode("monitor")
     log.info(
-        "headless monitoring: %s button %s -> %s",
+        "headless monitoring: %s %s -> %s",
         settings.get("device_name") or settings.get("device_guid"),
-        settings["button"],
+        describe_triggers(settings),
         settings.get("process_match") or settings.get("title_match"),
     )
     try:
