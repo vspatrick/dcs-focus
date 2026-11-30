@@ -18,6 +18,8 @@ portable exe, no Python needed.
 - **Startup launcher**: a user-managed list of programs (SimShaker, OpenTrack, voice
   chat…) started in order when DCS Focus opens, with a configurable delay (2000 ms by
   default) before each one, skipping anything already running.
+- **Close all & exit** button: asks the listed programs to close (WM_CLOSE), terminates
+  the stragglers, then quits DCS Focus.
 - Targets DCS by process name (`DCS.exe`), so it survives DCS updates and title changes.
 - Restores DCS if it is minimized, and does nothing when DCS is already in front.
 - **Remembers its window position** (multi-monitor aware) and reopens there next time.
@@ -85,6 +87,11 @@ you want the skip behaviour.
 
 Programs that open a window will take the foreground as they start; background tools
 (SimShaker, OpenTrack, voice chat) usually don't.
+
+The **✕ Close all & exit** button (bottom right) shuts the listed programs down before
+quitting: it posts `WM_CLOSE` to their windows, waits two seconds, then terminates
+whatever is left. It asks first when something from the list is running. Shortcuts
+(`.lnk`) cannot be matched to a process, so they are not closed this way.
 
 Now alt-tab to anything and press your button: DCS comes forward. Other apps are
 unaffected — only this process listens for that button.

@@ -918,24 +918,110 @@ kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTR
 kernel32.Process32FirstW.restype = wintypes.BOOL
 kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
 kernel32.Process32NextW.restype = wintypes.BOOL
+kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+kernel32.TerminateProcess.restype = wintypes.BOOL
+user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.PostMessageW.restype = wintypes.BOOL
+
+WM_CLOSE = 0x0010
+PROCESS_TERMINATE = 0x0001
 
 
-def running_process_names() -> set[str]:
-    """Lower-case executable names of all running processes."""
+def list_processes() -> list[tuple[str, int]]:
+    """(lower-case executable name, pid) for every running process."""
     snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
     if not snapshot or snapshot == ctypes.c_void_p(-1).value:
-        return set()
-    names: set[str] = set()
+        return []
+    found: list[tuple[str, int]] = []
     try:
         entry = PROCESSENTRY32W()
         entry.dwSize = ctypes.sizeof(entry)
         more = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
         while more:
-            names.add((entry.szExeFile or "").lower())
+            found.append(((entry.szExeFile or "").lower(), int(entry.th32ProcessID)))
             more = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
     finally:
         kernel32.CloseHandle(snapshot)
-    return names
+    return found
+
+
+def running_process_names() -> set[str]:
+    """Lower-case executable names of all running processes."""
+    return {name for name, _pid in list_processes()}
+
+
+def ask_windows_to_close(pids: set[int]) -> int:
+    """Post WM_CLOSE to the visible top-level windows of those processes."""
+    posted = 0
+
+    @WNDENUMPROC
+    def callback(hwnd, _lparam):
+        nonlocal posted
+        try:
+            owner = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+            if owner.value in pids and user32.IsWindowVisible(hwnd):
+                user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+                posted += 1
+        except Exception:
+            pass
+        return True
+
+    user32.EnumWindows(callback, 0)
+    return posted
+
+
+def terminate_process(pid: int) -> bool:
+    handle = kernel32.OpenProcess(PROCESS_TERMINATE, False, pid)
+    if not handle:
+        return False
+    try:
+        return bool(kernel32.TerminateProcess(handle, 1))
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def close_listed_programs(entries: list, grace_seconds: float = 2.0) -> list[str]:
+    """Close (then forcibly terminate) the running programs from the list.
+
+    Returns the labels of the programs that were asked to close.
+    """
+    labels: dict[str, str] = {}
+    for entry in entries:
+        path = str(entry.get("path", ""))
+        if not path:
+            continue
+        executable = os.path.basename(path).lower()
+        labels.setdefault(executable, entry.get("name") or os.path.basename(path))
+    if not labels:
+        return []
+
+    own_pid = os.getpid()
+    targets = [
+        (name, pid) for name, pid in list_processes() if name in labels and pid != own_pid
+    ]
+    if not targets:
+        return []
+
+    pids = {pid for _name, pid in targets}
+    for name, pid in sorted(targets):
+        log.info("closing %s (pid %s)", labels[name], pid)
+    ask_windows_to_close(pids)
+
+    deadline = time.monotonic() + max(0.0, grace_seconds)
+    while time.monotonic() < deadline:
+        remaining = [pid for name, pid in list_processes() if name in labels and pid != own_pid]
+        if not remaining:
+            break
+        time.sleep(0.1)
+
+    for name, pid in list_processes():
+        if name in labels and pid != own_pid:
+            if terminate_process(pid):
+                log.info("terminated %s (pid %s)", labels[name], pid)
+            else:
+                log.warning("could not terminate %s (pid %s)", labels[name], pid)
+    return sorted({labels[name] for name, _pid in targets})
 
 
 def split_arguments(text: str) -> list[str]:
@@ -1497,15 +1583,23 @@ class FocusApp:
         ttk.Button(actions, text="Test focus", command=self.test_focus).pack(side="left", padx=(8, 0))
         ttk.Button(actions, text="Save", command=self._on_save_clicked).pack(side="left", padx=(8, 0))
 
+        footer = ttk.Frame(self.root, padding=(14, 6, 14, 10))
+        footer.pack(fill="x")
         status = ttk.Label(
-            self.root,
+            footer,
             textvariable=self.status_var,
-            wraplength=560,
+            wraplength=390,
             justify="left",
             foreground="#222222",
-            padding=(14, 8, 14, 12),
         )
-        status.pack(fill="x")
+        status.pack(side="left", fill="x", expand=True)
+        self.close_all_button = ttk.Button(
+            footer,
+            text="✕  Close all & exit",
+            command=self.close_all_and_exit,
+            width=18,
+        )
+        self.close_all_button.pack(side="right", padx=(10, 0))
 
     def _restore_window_position(self) -> None:
         """Put the window back where it was, unless that spot no longer exists."""
@@ -1810,6 +1904,31 @@ class FocusApp:
         )
 
     # -- shutdown ---------------------------------------------------------
+    def close_all_and_exit(self) -> None:
+        """Close the listed programs, then quit DCS Focus."""
+        running = [
+            entry
+            for entry in self.programs
+            if os.path.basename(str(entry.get("path", ""))).lower() in running_process_names()
+        ]
+        if running:
+            names = "\n".join(
+                f"• {entry.get('name') or os.path.basename(str(entry.get('path', '')))}"
+                for entry in running
+            )
+            if not self.messagebox.askyesno(
+                APP_NAME,
+                f"Close these programs and exit DCS Focus?\n\n{names}",
+                parent=self.root,
+            ):
+                return
+            self._set_status("Closing listed programs…")
+            self.root.update_idletasks()
+            closed = close_listed_programs(self.programs)
+            if closed:
+                log.info("closed on exit: %s", ", ".join(closed))
+        self.on_close()
+
     def on_close(self) -> None:
         self._save()
         self.watcher.set_mode("idle")
