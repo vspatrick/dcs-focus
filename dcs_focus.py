@@ -31,6 +31,7 @@ from ctypes import wintypes
 from typing import NamedTuple
 
 APP_NAME = "DCS Focus"
+APP_VERSION = "1.3.0"
 if getattr(sys, "frozen", False):
     # PyInstaller one-file build: __file__ lives in a temp extraction folder.
     APP_DIR = os.path.dirname(os.path.abspath(sys.executable))
@@ -1902,6 +1903,13 @@ class FocusApp:
             width=18,
         )
         self.close_all_button.pack(side="right", padx=(10, 0))
+
+        ttk.Label(
+            self.root,
+            text=f"v{APP_VERSION}",
+            foreground="#8a8a8a",
+            padding=(14, 0, 14, 8),
+        ).pack(anchor="e")
 
     def _restore_window_position(self) -> None:
         """Put the window back where it was, unless that spot no longer exists."""
