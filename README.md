@@ -15,6 +15,8 @@ portable exe, no Python needed.
   your controllers is which.
 - Optional **axis trigger**: moving the stick (or any other axis) also brings DCS
   forward, with an 8% deadzone and a cooldown so drift and flying don't spam it.
+- Optional **any-button trigger**: any button on any connected controller brings DCS
+  forward, not just the learned one.
 - **Startup launcher**: a user-managed list of programs (SimShaker, OpenTrack, voice
   chat…) started in order when DCS Focus opens, with a configurable delay (2000 ms by
   default) before each one, skipping anything already running.
@@ -68,7 +70,9 @@ axis moves**. It listens to every connected controller, so the stick triggers ev
 the button lives on the throttle (or on a vJoy device).
 
 **Focus when a joystick button is pressed** can be unticked to run axis-only (or to pause
-the button trigger); at least one of the two triggers must stay enabled.
+the button trigger). **Also focus on any joystick button** ignores the learned number and
+fires on every button of every connected controller — including controllers other than
+the one the button was learned on. At least one trigger must stay enabled.
 
 ## Start programs with DCS Focus
 
@@ -140,10 +144,10 @@ Diagnostics and focus results are written to `dcs_focus.log` (rotated, max ~256 
   change of more than 8% of that axis' range counts as input. Triggers are rate
   limited to one per 1.2 s, and while DCS is already focused every axis is ignored
   silently (so flying never touches the foreground).
-- On the rising edge of your button (when that trigger is enabled), or on an axis move,
-  the app enumerates top-level windows, matches them by process name (and optionally a
-  title substring), and prefers the largest, non-minimized match — DCS shows a small
-  splash window from the same process.
+- On the rising edge of your button (when that trigger is enabled), on any button when
+  the any-button option is on, or on an axis move, the app enumerates top-level windows,
+  matches them by process name (and optionally a title substring), and prefers the
+  largest, non-minimized match — DCS shows a small splash window from the same process.
 - Bringing a window forward is attempted in escalating steps: `SetForegroundWindow`,
   then `AttachThreadInput` + `BringWindowToTop`, then an ALT-tap unlock, then
   `SwitchToThisWindow`, with a short grace period before it reports failure.

@@ -47,6 +47,7 @@ DEFAULT_SETTINGS = {
     "title_match": "",
     "skip_when_focused": True,
     "focus_on_button": True,
+    "focus_on_any_button": False,
     "focus_on_axis": False,
     "start_programs": [],
     "program_delay_ms": 2000,
@@ -1426,7 +1427,9 @@ def save_settings(settings: dict) -> bool:
 
 def describe_triggers(settings: dict) -> str:
     parts = []
-    if settings.get("focus_on_button", True):
+    if settings.get("focus_on_any_button"):
+        parts.append("any button")
+    elif settings.get("focus_on_button", True):
         parts.append(f"button {settings.get('button', 1)}")
     if settings.get("focus_on_axis"):
         parts.append("any axis movement")
@@ -1436,8 +1439,12 @@ def describe_triggers(settings: dict) -> str:
 def validate_settings(settings: dict) -> str | None:
     if not str(settings.get("device_guid", "")).strip():
         return "Choose your controller in the Controller box (or press Learn to pick it automatically)."
-    if not settings.get("focus_on_button", True) and not settings.get("focus_on_axis", False):
-        return "Enable at least one trigger: a joystick button or axis movement."
+    if (
+        not settings.get("focus_on_button", True)
+        and not settings.get("focus_on_any_button", False)
+        and not settings.get("focus_on_axis", False)
+    ):
+        return "Enable at least one trigger: a joystick button, any button, or axis movement."
     try:
         button = int(settings.get("button", 0))
     except (TypeError, ValueError):
@@ -1534,10 +1541,12 @@ class Watcher(threading.Thread):
             self._status("Choose your controller, then press Start monitoring.")
             return
 
-        watch_axes = mode == "monitor" and bool(settings.get("focus_on_axis"))
+        watch_all = mode == "monitor" and bool(
+            settings.get("focus_on_axis") or settings.get("focus_on_any_button")
+        )
         now = time.monotonic()
         if now >= self._next_attach:
-            if mode == "learn" or watch_axes:
+            if mode == "learn" or watch_all:
                 controllers.attach_all()
             else:
                 controllers.attach(guid)
@@ -1545,7 +1554,7 @@ class Watcher(threading.Thread):
 
         readings = (
             controllers.poll_all()
-            if mode == "learn" or watch_axes
+            if mode == "learn" or watch_all
             else {guid: controllers.poll(guid)}
         )
         self._process_masks(controllers, mode, settings, readings)
@@ -1609,6 +1618,9 @@ class Watcher(threading.Thread):
             if edges.get(guid, 0) & (1 << (button - 1)):
                 self._focus(settings, reason="button")
                 triggered = True
+        if settings.get("focus_on_any_button") and edges and not triggered:
+            self._focus(settings, reason="any button")
+            triggered = True
         if settings.get("focus_on_axis") and not triggered:
             self._check_axes(controllers, readings, now, settings)
 
@@ -1659,7 +1671,7 @@ class Watcher(threading.Thread):
             foreground_title = buffer.value
         log.info(
             "%s: target hwnd=%s %r, foreground hwnd=%s %r",
-            "axis movement" if reason == "axis" else "button press",
+            {"axis": "axis movement", "any button": "any button press"}.get(reason, "button press"),
             target.hwnd,
             target.title,
             foreground,
@@ -1721,6 +1733,7 @@ class FocusApp:
         self.title_var = tk.StringVar(value=settings.get("title_match", ""))
         self.skip_var = tk.BooleanVar(value=bool(settings.get("skip_when_focused", True)))
         self.button_focus_var = tk.BooleanVar(value=bool(settings.get("focus_on_button", True)))
+        self.any_button_var = tk.BooleanVar(value=bool(settings.get("focus_on_any_button", False)))
         self.axis_var = tk.BooleanVar(value=bool(settings.get("focus_on_axis", False)))
         self.autostart_var = tk.BooleanVar(value=bool(settings.get("autostart_monitor", True)))
         self.delay_var = tk.StringVar(value=str(settings.get("program_delay_ms", 2000)))
@@ -1848,6 +1861,11 @@ class FocusApp:
             options,
             text="Focus when a joystick button is pressed",
             variable=self.button_focus_var,
+        ).pack(anchor="w")
+        ttk.Checkbutton(
+            options,
+            text="Also focus on any joystick button",
+            variable=self.any_button_var,
         ).pack(anchor="w")
         ttk.Checkbutton(
             options,
@@ -2095,6 +2113,7 @@ class FocusApp:
             "title_match": self.title_var.get().strip(),
             "skip_when_focused": bool(self.skip_var.get()),
             "focus_on_button": bool(self.button_focus_var.get()),
+            "focus_on_any_button": bool(self.any_button_var.get()),
             "focus_on_axis": bool(self.axis_var.get()),
             "start_programs": [dict(entry) for entry in self.programs],
             "program_delay_ms": self._program_delay(),
